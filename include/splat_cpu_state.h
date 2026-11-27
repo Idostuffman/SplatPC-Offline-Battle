@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 // Shared Espresso CPUState and dispatch callback types used by the RebrewU
 // host runtime, generated code, and standalone C/C++ plugin mods.

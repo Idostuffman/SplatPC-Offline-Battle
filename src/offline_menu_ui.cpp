@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -930,7 +931,9 @@ int draw_ai_training_screen(const SplatModUi* ui, const SplatModUiEx* ex, ModCon
 int draw_page(const SplatModUi* ui, void* user) {
     if (!ui || !user) return SPLATMOD_MENU_STAY;
     auto* mgr = static_cast<ModConfigManager*>(user);
-    const SplatModUiEx* ex = (ui->ex && ui->ex->struct_size >= sizeof(SplatModUiEx)) ? ui->ex : nullptr;
+    constexpr uint32_t kMinUiExSize =
+        static_cast<uint32_t>(offsetof(SplatModUiEx, stage_card) + sizeof(SplatModUiEx::stage_card));
+    const SplatModUiEx* ex = (ui->ex && ui->ex->struct_size >= kMinUiExSize) ? ui->ex : nullptr;
     if (!ex) {
         ui->text_colored(ui->user, 1.0f, 0.35f, 0.35f, 1.0f, "Host UI extension missing.");
         if (ui->button(ui->user, "Close", 220.0f)) return SPLATMOD_MENU_CLOSE;

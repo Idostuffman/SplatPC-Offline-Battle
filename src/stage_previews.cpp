@@ -3,6 +3,7 @@
 #include "gambit_addrs.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -683,7 +684,9 @@ void write_rgba_as_bmp(const std::filesystem::path& path, const DecodedImageRgba
 }
 
 void StagePreviewCache::ensure_uploaded(const SplatModUi* ui) {
-    if (!ui || !ui->ex || ui->ex->struct_size < sizeof(SplatModUiEx)) return;
+    constexpr uint32_t kMinPreviewUiExSize =
+        static_cast<uint32_t>(offsetof(SplatModUiEx, detile_gx2_mip0) + sizeof(SplatModUiEx::detile_gx2_mip0));
+    if (!ui || !ui->ex || ui->ex->struct_size < kMinPreviewUiExSize) return;
     if (!ui->ex->create_rgba_texture || !ui->ex->detile_gx2_mip0) return;
 
     last_ex_ = ui->ex;

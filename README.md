@@ -54,3 +54,10 @@ ctest --test-dir build -C Release --output-on-failure
 ```
 
 The built plugin lands at `build/Release/offline_battle.dll` (or `build/offline_battle.so` on Linux).
+
+To verify or sync `include/splat_mod_api.h` and `include/splat_cpu_state.h` against a sibling `SplatPC-Splatoon-Native-PC-Port` checkout:
+
+```powershell
+cmake -DMODE=check -P scripts/sync_mod_api.cmake
+cmake -DMODE=sync -P scripts/sync_mod_api.cmake
+```

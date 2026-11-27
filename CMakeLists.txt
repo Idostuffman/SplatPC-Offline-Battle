@@ -79,3 +79,21 @@ if(OFFLINE_BATTLE_BUILD_TESTS)
     endif()
     add_test(NAME offline_battle_mod_integration COMMAND offline_battle_mod_test $<TARGET_FILE:offline_battle>)
 endif()
+
+set(SPLATPC_PORT_INCLUDE_DIR "" CACHE PATH "Optional path to SplatPC-Splatoon-Native-PC-Port/recompiler/port/include for header sync")
+set(_sync_upstream_arg "")
+if(NOT SPLATPC_PORT_INCLUDE_DIR STREQUAL "")
+    set(_sync_upstream_arg "-DUPSTREAM_DIR=${SPLATPC_PORT_INCLUDE_DIR}")
+endif()
+
+add_custom_target(check_mod_api
+    COMMAND ${CMAKE_COMMAND} -DMODE=check ${_sync_upstream_arg} -P "${CMAKE_CURRENT_SOURCE_DIR}/scripts/sync_mod_api.cmake"
+    COMMENT "Checking Mod API headers against SplatPC-Splatoon-Native-PC-Port"
+    VERBATIM
+)
+
+add_custom_target(sync_mod_api
+    COMMAND ${CMAKE_COMMAND} -DMODE=sync ${_sync_upstream_arg} -P "${CMAKE_CURRENT_SOURCE_DIR}/scripts/sync_mod_api.cmake"
+    COMMENT "Syncing Mod API headers from SplatPC-Splatoon-Native-PC-Port"
+    VERBATIM
+)

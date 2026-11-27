@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 // Public C/C++ Modding SDK for SplatPC.
 // Place compiled mod shared libraries (*.dll on Windows, *.so on Linux) in the

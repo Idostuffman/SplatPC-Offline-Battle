@@ -1,0 +1,185 @@
+name: Build & Release
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to create & publish (e.g. v1.0.0). Leave empty for a build-only run.'
+        required: false
+        type: string
+        default: ''
+      prerelease:
+        description: 'Mark the GitHub Release as a pre-release'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build & Test (Windows x64)
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure & build mod
+        shell: pwsh
+        run: |
+          cmake -S . -B build -A x64 -DOFFLINE_BATTLE_BUILD_TESTS=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run tests
+        shell: pwsh
+        run: |
+          ctest --test-dir build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Windows artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/stage/mods, dist/stage/tools | Out-Null
+          Copy-Item build/Release/offline_battle.dll dist/offline_battle.dll
+          Copy-Item build/Release/offline_battle.dll dist/stage/mods/offline_battle.dll
+          Copy-Item build/Release/offline_battle_ai_tool.exe dist/stage/tools/offline_battle_ai_tool.exe
+          Copy-Item README.md dist/stage/README.md
+          Compress-Archive -Path dist/stage/* -DestinationPath dist/SplatPC-Offline-Battle-windows-x64.zip -Force
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: offline_battle-windows-x64
+          path: |
+            dist/offline_battle.dll
+            dist/SplatPC-Offline-Battle-windows-x64.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: Build & Test (Linux x64)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure & build mod
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOFFLINE_BATTLE_BUILD_TESTS=ON
+          cmake --build build --parallel "$(nproc)"
+
+      - name: Run tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Package Linux artifacts
+        run: |
+          mkdir -p dist/stage/mods dist/stage/tools
+          cp build/offline_battle.so dist/offline_battle.so
+          cp build/offline_battle.so dist/stage/mods/offline_battle.so
+          cp build/offline_battle_ai_tool dist/stage/tools/offline_battle_ai_tool
+          chmod +x dist/stage/tools/offline_battle_ai_tool
+          cp README.md dist/stage/README.md
+          tar -C dist/stage -czf dist/SplatPC-Offline-Battle-linux-x64.tar.gz mods tools README.md
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: offline_battle-linux-x64
+          path: |
+            dist/offline_battle.so
+            dist/SplatPC-Offline-Battle-linux-x64.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-24.04
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          cd release-assets
+          sha256sum \
+            offline_battle.dll \
+            offline_battle.so \
+            SplatPC-Offline-Battle-windows-x64.zip \
+            SplatPC-Offline-Battle-linux-x64.tar.gz \
+            > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+          TARGET_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$RELEASE_TAG" ]] || [[ ! "$RELEASE_TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Error: Invalid or empty release tag '$RELEASE_TAG'. Allowed characters: A-Za-z0-9._-" >&2
+            exit 1
+          fi
+
+          PRERELEASE_ARGS=()
+          if [[ "$IS_PRERELEASE" == "true" ]] || [[ "$RELEASE_TAG" == *-* ]]; then
+            PRERELEASE_ARGS+=(--prerelease)
+          fi
+
+          cat > release-notes.md <<'EOF'
+          ## SplatPC Offline Battle
+
+          | Platform | Download | Contents |
+          |---|---|---|
+          | Windows (x64) | `SplatPC-Offline-Battle-windows-x64.zip` | `mods/offline_battle.dll`, `tools/offline_battle_ai_tool.exe`, `README.md` |
+          | Linux (x64) | `SplatPC-Offline-Battle-linux-x64.tar.gz` | `mods/offline_battle.so`, `tools/offline_battle_ai_tool`, `README.md` |
+          | Standalone binaries | `offline_battle.dll` / `offline_battle.so` | Direct mod plugin binary |
+          | Checksums | `SHA256SUMS.txt` | SHA-256 verification hashes |
+
+          ### Quick Install
+          1. Copy `offline_battle.dll` (Windows) or `offline_battle.so` (Linux) into the `mods/` folder next to `Splatoon.exe` / `Splatoon` (or set `RBREW_MODS_DIR`).
+          2. Launch SplatPC and enter **Deca Tower Lobby** (or press **ESC → Mods → Offline Battle**).
+          EOF
+
+          ASSETS=(
+            release-assets/offline_battle.dll
+            release-assets/offline_battle.so
+            release-assets/SplatPC-Offline-Battle-windows-x64.zip
+            release-assets/SplatPC-Offline-Battle-linux-x64.tar.gz
+            release-assets/SHA256SUMS.txt
+          )
+
+          if gh release view "$RELEASE_TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" --repo "$REPO" --clobber "${ASSETS[@]}"
+          else
+            gh release create "$RELEASE_TAG" \
+              --repo "$REPO" \
+              --target "$TARGET_SHA" \
+              --title "SplatPC Offline Battle ${RELEASE_TAG}" \
+              --notes "$(cat release-notes.md)" \
+              --generate-notes \
+              "${PRERELEASE_ARGS[@]}" \
+              "${ASSETS[@]}"
+          fi

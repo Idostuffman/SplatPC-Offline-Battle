@@ -18,7 +18,8 @@ void TeamDirector::reset(int team) {
 void TeamDirector::update(int team, BattleRule rule, Difficulty difficulty, float match_progress,
                           const std::array<PlayerObservation, 8>& obs, const StageNavigator& nav, uint32_t frame_num,
                           const RankedObjectiveState* ranked_obj, const PerceptionEngine* perception,
-                          const LearnedPlaystyleModel* learned, float imitation_strength) {
+                          const LearnedPlaystyleModel* learned, float imitation_strength, bool human_in_slot0,
+                          bool human_rally_active) {
     team_ = team;
     const DifficultyProfile profile = profile_for(difficulty);
     const int n_nodes = static_cast<int>(nav.nodes().size());
@@ -61,15 +62,10 @@ void TeamDirector::update(int team, BattleRule rule, Difficulty difficulty, floa
         }
     }
 
-    // Keep Alpha bots dispersed away from human Slot 0's current area unless assisting or objective-grouped
+    // Mild node dispersion around Slot 0 so non-wingman teammates spread out without fleeing the player
     if (team == 0 && obs[0].valid && obs[0].alive) {
         const int human_node = nav.find_nearest_node(obs[0].pos);
-        crowd_penalties_[static_cast<size_t>(human_node)] += 7.5f;
-        for (int ni = 0; ni < n_nodes; ++ni) {
-            if (ni != human_node && nav.nodes()[static_cast<size_t>(ni)].pos.dist_xz(obs[0].pos) < 18.0f * ws) {
-                crowd_penalties_[static_cast<size_t>(ni)] += 3.5f;
-            }
-        }
+        crowd_penalties_[static_cast<size_t>(human_node)] += human_in_slot0 ? 2.2f : 5.5f;
     }
 
     // Build per-node exploration bonus: unpainted area density + unvisited frontier age + learned human heatmap
@@ -86,18 +82,21 @@ void TeamDirector::update(int team, BattleRule rule, Difficulty difficulty, floa
             bonus += unpainted_w * (1.0f - f_frac);
         }
         const uint32_t last_v = node_last_visited_frame_[static_cast<size_t>(ni)];
-        const float age =
-            (last_v == 0u) ? 1500.0f : static_cast<float>(frame_num >= last_v ? (frame_num - last_v) : 0u);
-        bonus += 2.8f * std::clamp(age / 1500.0f, 0.0f, 1.0f);
+        if (last_v == 0u) {
+            bonus += 4.5f;
+        } else {
+            const float age = static_cast<float>(frame_num >= last_v ? (frame_num - last_v) : 0u);
+            bonus += 2.8f * std::clamp(age / 1200.0f, 0.0f, 1.0f);
+        }
         if (use_imit) {
             float ru = 0.0f;
             float rv = 0.0f;
             float ry = 0.0f;
             world_to_team_uv(nd.pos, nav, team, ru, rv, ry);
             const float heat = query_model_heatmap(*learned, nav.stage_id(), ru, rv);
-            bonus += 2.8f * imit_w * heat;
+            bonus += 1.1f * imit_w * heat;
             if (nd.lane != 0) {
-                bonus += 1.4f * imit_w * learned->learned_flank_width;
+                bonus += 1.1f * imit_w * learned->learned_flank_width;
             }
         }
         exploration_bonus[static_cast<size_t>(ni)] = bonus;
@@ -116,7 +115,7 @@ void TeamDirector::update(int team, BattleRule rule, Difficulty difficulty, floa
         bool team_spotted = false;
         for (int t_slot : alive_allies) {
             if (e.last_seen_frame[t_slot] != 0 && frame_num >= e.last_seen_frame[t_slot] &&
-                (frame_num - e.last_seen_frame[t_slot]) <= 120u) {
+                (frame_num - e.last_seen_frame[t_slot]) <= 240u) {
                 team_spotted = true;
                 break;
             }
@@ -182,7 +181,11 @@ void TeamDirector::update(int team, BattleRule rule, Difficulty difficulty, floa
             const auto& p = obs[static_cast<size_t>(a_slot)];
             const auto& awp = get_weapon_profile(p.weapon_id);
             float d = p.pos.dist_xz(ranked_obj->primary_pos);
-            if (is_long_range_anchor(awp)) d += 12.0f * ws;
+            if (is_long_range_anchor(awp)) {
+                d += 12.0f * ws;
+            } else if (rule == BattleRule::Rainmaker && is_fast_objective_runner(awp)) {
+                d -= (awp.wclass == WeaponClass::Brush) ? (8.0f * ws) : (5.5f * ws);
+            }
             if (d < best_d) {
                 best_d = d;
                 best_pickup_slot = a_slot;
@@ -212,6 +215,61 @@ void TeamDirector::update(int team, BattleRule rule, Difficulty difficulty, floa
         }
     }
 
+    // Identify highest-paint teammates (excluding human slot 0 so the 3 AI bots keep real team roles)
+    int best_painter_slot = -1;
+    float best_painter_rating = -1.0f;
+    int second_painter_slot = -1;
+    float second_painter_rating = -1.0f;
+    for (int s : all_team_slots) {
+        if (team == 0 && human_in_slot0 && s == 0) continue;
+        const auto& wp_cand = get_weapon_profile(obs[static_cast<size_t>(s)].weapon_id);
+        const float r = weapon_paint_rating(wp_cand);
+        const float eff_r = (wp_cand.wclass == WeaponClass::Charger || wp_cand.wclass == WeaponClass::Blaster)
+                                ? (r - 1.0f)
+                                : r;
+        if (eff_r > best_painter_rating) {
+            second_painter_slot = best_painter_slot;
+            second_painter_rating = best_painter_rating;
+            best_painter_slot = s;
+            best_painter_rating = eff_r;
+        } else if (eff_r > second_painter_rating) {
+            second_painter_slot = s;
+            second_painter_rating = eff_r;
+        }
+    }
+    if (best_painter_rating < 0.0f && best_painter_slot >= 0) {
+        best_painter_rating = weapon_paint_rating(get_weapon_profile(obs[static_cast<size_t>(best_painter_slot)].weapon_id));
+    }
+
+    // Pick a dedicated Mid Slayer (MidSkirmisher) distinct from best_painter_slot (and human slot 0)
+    int best_mid_slayer_slot = -1;
+    float best_slayer_score = -1e6f;
+    for (int s : all_team_slots) {
+        if (team == 0 && human_in_slot0 && s == 0) continue;
+        if (all_team_slots.size() >= (human_in_slot0 ? 3u : 2u) && s == best_painter_slot) continue;
+        const auto& wp_cand = get_weapon_profile(obs[static_cast<size_t>(s)].weapon_id);
+        float sc = 0.0f;
+        switch (wp_cand.wclass) {
+        case WeaponClass::Blaster: sc = 3.0f; break;
+        case WeaponClass::Slosher: sc = 2.2f; break;
+        case WeaponClass::Shooter:
+            sc = (wp_cand.weapon_set_id == 1040 || wp_cand.weapon_set_id == 1041 ||
+                  wp_cand.weapon_set_id == 1050 || wp_cand.weapon_set_id == 1071 ||
+                  wp_cand.weapon_set_id == 1080)
+                     ? 2.0f
+                     : 1.0f;
+            break;
+        case WeaponClass::Roller: sc = 1.6f; break;
+        case WeaponClass::Brush: sc = 1.1f; break;
+        case WeaponClass::Splatling: sc = 0.6f; break;
+        case WeaponClass::Charger: sc = -3.0f; break;
+        }
+        if (sc > best_slayer_score) {
+            best_slayer_score = sc;
+            best_mid_slayer_slot = s;
+        }
+    }
+
     // Assign complementary roles & lanes across bots on this team with hard goal reservation
     const int phase_flip = ((frame_num / 900u) & 1u) != 0u ? 1 : -1;
     const std::array<int, 4> kLaneOrder = {-1, 1, 0, phase_flip};
@@ -220,20 +278,50 @@ void TeamDirector::update(int team, BattleRule rule, Difficulty difficulty, floa
         TeamDirective dir{};
         const auto& p = obs[static_cast<size_t>(s)];
         const auto& wp = get_weapon_profile(p.weapon_id);
+        const float paint_r = weapon_paint_rating(wp);
 
-        if (rule != BattleRule::TurfWar && bot_ordinal == 1) {
+        if ((human_in_slot0 ? (all_team_slots.size() >= 3u) : (all_team_slots.size() >= 2u)) &&
+            s == best_mid_slayer_slot && wp.wclass != WeaponClass::Charger) {
+            // Mid Slayer: heads to center immediately to control mid and hunt kills
+            dir.role = TeamRole::MidSkirmisher;
+        } else if (s == best_painter_slot && wp.wclass != WeaponClass::Charger &&
+                   (wp.wclass != WeaponClass::Blaster || best_painter_rating < 0.45f)) {
+            // Base Inker -> Mid Defender: covers home base early, then rotates to defend mid
+            dir.role = TeamRole::TurfPainter;
+        } else if (wp.wclass == WeaponClass::Charger) {
             dir.role = TeamRole::ObjectiveAnchor;
-            dir.protect_zone = true;
+            dir.protect_zone = (rule != BattleRule::TurfWar);
+        } else if (wp.wclass == WeaponClass::Splatling) {
+            if (rule == BattleRule::TurfWar && s == second_painter_slot) {
+                dir.role = TeamRole::TurfPainter;
+            } else {
+                dir.role = TeamRole::ObjectiveAnchor;
+                dir.protect_zone = (rule != BattleRule::TurfWar);
+            }
+        } else if (wp.wclass == WeaponClass::Blaster) {
+            dir.role = TeamRole::MidSkirmisher;
+        } else if (wp.wclass == WeaponClass::Roller) {
+            if (rule == BattleRule::TurfWar) {
+                dir.role = TeamRole::TurfPainter;
+            } else {
+                dir.role = TeamRole::Flanker;
+            }
+        } else if (wp.wclass == WeaponClass::Brush) {
+            if (rule == BattleRule::TurfWar && s == second_painter_slot) {
+                dir.role = TeamRole::TurfPainter;
+            } else {
+                dir.role = TeamRole::Flanker;
+            }
+        } else if (rule == BattleRule::TurfWar &&
+                   (s == second_painter_slot || (match_progress > 0.68f && paint_r >= 0.50f))) {
+            dir.role = TeamRole::TurfPainter;
         } else if (is_long_range_anchor(wp)) {
             dir.role = TeamRole::ObjectiveAnchor;
-        } else if (rule == BattleRule::TurfWar &&
-                   (bot_ordinal == 0 || (bot_ordinal == 2 && match_progress < 0.40f) || match_progress > 0.68f)) {
-            dir.role = TeamRole::TurfPainter;
-        } else if (wp.wclass == WeaponClass::Roller || wp.wclass == WeaponClass::Brush ||
-                   (bot_ordinal == 2 && match_progress >= 0.18f)) {
+        } else if (rule != BattleRule::TurfWar && bot_ordinal == 1) {
+            dir.role = TeamRole::ObjectiveAnchor;
+            dir.protect_zone = true;
+        } else if (bot_ordinal == 2 && match_progress >= 0.18f) {
             dir.role = TeamRole::Flanker;
-        } else if (bot_ordinal == 0) {
-            dir.role = TeamRole::TurfPainter;
         } else {
             dir.role = TeamRole::MidSkirmisher;
         }
@@ -249,6 +337,12 @@ void TeamDirector::update(int team, BattleRule rule, Difficulty difficulty, floa
         }
         if (profile.teamwork_weight >= 0.55f) {
             dir.focus_enemy_slot = shared_focus_enemy;
+        }
+        if (shared_focus_enemy >= 0 &&
+            (dir.role == TeamRole::MidSkirmisher || dir.role == TeamRole::Flanker ||
+             (dir.role == TeamRole::TurfPainter && match_progress >= 0.35f))) {
+            dir.has_hunt_target = true;
+            dir.hunt_target_pos = obs[static_cast<size_t>(shared_focus_enemy)].pos;
         }
 
         const uint32_t rng_mix = static_cast<uint32_t>((s + 1) * 97u) ^ (frame_num / 45u);
@@ -379,6 +473,44 @@ void TeamDirector::update(int team, BattleRule rule, Difficulty difficulty, floa
 
         directives_[static_cast<size_t>(s)] = dir;
         ++bot_ordinal;
+    }
+
+    // Assign human Wingman (1 bot advances alongside human) or D-pad Up "C'mon!" Rally (up to 2 bots)
+    if (team == 0 && human_in_slot0 && obs[0].valid && obs[0].alive) {
+        const float human_rel_u =
+            dot_xz(obs[0].pos - nav.stage_center(), forward_adv) / std::max(1.0f, nav.half_len());
+        const bool want_rally = human_rally_active;
+        const bool want_wingman = !want_rally && (human_rel_u > -0.58f);
+        if (want_rally || want_wingman) {
+            const int max_followers = want_rally ? 2 : 1;
+            std::vector<std::pair<float, int>> candidates;
+            for (int a_slot : alive_allies) {
+                if (a_slot == 0) continue;
+                const auto& cand_dir = directives_[static_cast<size_t>(a_slot)];
+                if (cand_dir.is_rainmaker_carrier) continue;
+                if (rule == BattleRule::TowerControl && cand_dir.ride_or_escort_objective &&
+                    a_slot == best_pickup_slot) {
+                    continue;
+                }
+                if (!want_rally && cand_dir.role == TeamRole::TurfPainter && match_progress < 0.35f) {
+                    continue;
+                }
+                float d = obs[static_cast<size_t>(a_slot)].pos.dist_xz(obs[0].pos);
+                if (!want_rally && cand_dir.role == TeamRole::MidSkirmisher) {
+                    d -= 12.0f * ws;
+                } else if (!want_rally && cand_dir.role == TeamRole::ObjectiveAnchor) {
+                    d += 14.0f * ws;
+                }
+                candidates.push_back({d, a_slot});
+            }
+            std::sort(candidates.begin(), candidates.end());
+            const int take = std::min<int>(max_followers, static_cast<int>(candidates.size()));
+            for (int fi = 0; fi < take; ++fi) {
+                auto& fdir = directives_[static_cast<size_t>(candidates[static_cast<size_t>(fi)].second)];
+                fdir.follow_ally_slot = 0;
+                fdir.rally_to_ally = want_rally;
+            }
+        }
     }
 }
 

@@ -79,6 +79,13 @@ public:
     /** Nearest graph node to world position, penalizing extreme vertical drops. */
     int find_nearest_node(const Vec3& pos) const;
 
+    /** Real KCL-derived 48x48 walkable navgrid + wall-free A* pathfinding + string-pull smoothing. */
+    bool has_kcl_navgrid() const { return kcl_nav_ready_ && kcl_nav_walkable_count_ >= 16; }
+    int kcl_nav_walkable_count() const { return kcl_nav_walkable_count_; }
+    bool is_kcl_segment_clear(const Vec3& a, const Vec3& b) const;
+    std::vector<Vec3> find_kcl_path(const Vec3& start_pos, const Vec3& goal_pos, const Vec3* avoid_pos = nullptr,
+                                    float avoid_radius = 0.0f) const;
+
     /** A* pathfinding returning ordered node IDs from start to goal (inclusive). */
     std::vector<int> find_path_astar(int start_node, int goal_node, int team,
                                      const std::vector<float>& node_crowd_penalty,
@@ -126,9 +133,22 @@ private:
     };
 
     static constexpr int kObstacleGridDim = 48;
+    static constexpr int kKclNavDim = 48;
+
+    struct KclNavCell {
+        bool walkable = false;
+        bool is_grate = false;
+        bool reachable = false;
+        float y = 0.0f;
+        uint8_t adj_mask = 0u;
+    };
 
     void rebuild_world_positions();
     void snap_nodes_and_edges_to_kcl();
+    void build_kcl_navgrid();
+    bool world_to_kcl_nav_cell(const Vec3& pos, int& gx, int& gz) const;
+    Vec3 kcl_nav_cell_center(int gx, int gz) const;
+    int find_nearest_kcl_cell(const Vec3& pos, int max_radius = 6) const;
     bool is_stage_water_keepout(const Vec3& pos) const;
     bool world_to_obs_cell(const Vec3& pos, int& cx, int& cz) const;
 
@@ -153,6 +173,14 @@ private:
     std::vector<NavEdge> edges_;
     std::vector<std::vector<int>> adj_;
     std::array<uint8_t, kObstacleGridDim * kObstacleGridDim> obstacle_grid_{};
+
+    bool kcl_nav_ready_ = false;
+    float kcl_nav_min_x_ = 0.0f;
+    float kcl_nav_min_z_ = 0.0f;
+    float kcl_nav_cell_w_ = 1.0f;
+    float kcl_nav_cell_h_ = 1.0f;
+    int kcl_nav_walkable_count_ = 0;
+    std::array<KclNavCell, kKclNavDim * kKclNavDim> kcl_nav_{};
 };
 
 } // namespace offline_battle::ai

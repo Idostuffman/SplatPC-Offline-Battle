@@ -64,7 +64,7 @@ struct OfflineBattleConfig {
     bool debug_telemetry = false;
     bool record_human_gameplay = true;
     bool use_learned_ai = true;
-    int imitation_strength = 65; // 0..100
+    int imitation_strength = 80; // 0..100
 };
 
 class ModConfigManager {
@@ -88,6 +88,8 @@ public:
     void set_record_human_gameplay(bool enabled);
     void set_use_learned_ai(bool enabled);
     void set_imitation_strength(int strength);
+    /** Updates active match config in memory without persisting to offline_battle.ini. */
+    void set_runtime_match_setup(int stage_id, BattleRule rule, uint32_t seed);
 
     uint32_t get_preview_seed() const;
     uint32_t reroll_roster_seed();

@@ -258,7 +258,7 @@ bool PerceptionEngine::can_perceive_enemy(const PlayerObservation& observer, con
     const float fov_cos_limit = (profile.scan_interval_frames <= 6) ? -0.25f : 0.15f;
     const bool in_fov = cos_fov >= fov_cos_limit;
     const bool audible_close =
-        (dist < 10.5f * ws) || (target.firing && dist < (18.0f + profile.teamwork_weight * 8.0f) * ws);
+        (dist < 14.0f * ws) || (target.firing && dist < (22.0f + profile.teamwork_weight * 8.0f) * ws);
 
     if (!in_fov && !audible_close) {
         return false;
@@ -396,6 +396,11 @@ BotSenseSnapshot PerceptionEngine::evaluate_for_bot(int bot_slot, const StageNav
                 if (has_kcl) {
                     const KclFloorProbe fp = kcl->probe_floor(probe.x, me.pos.y + 30.0f, probe.z, 45.0f, 80.0f);
                     if (!fp.has_walkable_floor || fp.is_water_or_void || fp.is_grate) continue;
+                    const float eye_h = (ws > 2.5f) ? 12.0f : 1.4f;
+                    if (kcl->raycast_solid({me.pos.x, me.pos.y + eye_h, me.pos.z},
+                                           {probe.x, fp.floor_y + eye_h, probe.z}, nullptr, true)) {
+                        break;
+                    }
                 }
                 const InkSample isamp = g_ink_grid.sample(probe, nav, me.team);
                 if (isamp != InkSample::Friendly) {

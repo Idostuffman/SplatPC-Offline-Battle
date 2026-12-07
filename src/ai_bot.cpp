@@ -80,6 +80,14 @@ void BotBrain::init(int slot, int team, int weapon_set_id, Difficulty difficulty
 
     aggression_bias_ = 0.88f + static_cast<float>(next_rng() % 28u) * 0.01f;
     caution_bias_ = 0.88f + static_cast<float>(next_rng() % 28u) * 0.01f;
+    world_path_.clear();
+    world_path_idx_ = 0;
+    cached_world_goal_ = {};
+    last_world_path_frame_ = 0;
+    prev_damage_ = 0.0f;
+    hit_alert_frames_ = 0;
+    has_hit_alert_dir_ = false;
+    hit_alert_dir_ = {0.0f, 0.0f, 1.0f};
 }
 
 void BotBrain::set_difficulty(Difficulty diff) {
@@ -132,7 +140,7 @@ Vec3 BotBrain::choose_detour_direction(const PlayerObservation& me, const StageN
     return best_dir.normalized_xz();
 }
 
-void BotBrain::update_unstuck_detector(const PlayerObservation& me, const BotSenseSnapshot& sense,
+void BotBrain::update_unstuck_detector(const PlayerObservation& me, const BotSenseSnapshot& /*sense*/,
                                        const TeamDirective& directive, StageNavigator& nav, float /*dt*/) {
     if (!me.alive || me.superjumping) {
         stalled_frames_ = 0;
@@ -157,12 +165,10 @@ void BotBrain::update_unstuck_detector(const PlayerObservation& me, const BotSen
     const bool near_tower_ride =
         (nav.rule() == BattleRule::TowerControl && directive.ride_or_escort_objective && obj_d < 5.0f * ws);
     const bool near_barrier_pop = directive.pop_rainmaker_barrier && obj_d < 15.0f * ws;
-    const bool painting_local_turf = (state_ == BotState::PaintTurf && me.firing && !me.submerged &&
-                                      effective_underfoot(sense) != InkSample::Friendly);
     const bool active_wall_climb = (wall_climb_frames_ > 0 && wall_climb_frames_ < 95);
     const bool intentional_local =
         (state_ == BotState::EngageEnemy || state_ == BotState::RefillInk || state_ == BotState::AmbushHide ||
-         near_zone_sweep || near_tower_ride || near_barrier_pop || painting_local_turf || active_wall_climb);
+         near_zone_sweep || near_tower_ride || near_barrier_pop || active_wall_climb);
 
     bool trigger_detour = false;
     if (!intentional_local && state_ != BotState::SuperJump) {
@@ -218,6 +224,8 @@ void BotBrain::update_unstuck_detector(const PlayerObservation& me, const BotSen
             cached_goal_node_ = -1;
         }
         path_.clear();
+        world_path_.clear();
+        world_path_idx_ = 0;
     } else if (unstuck_frames_ > 0) {
         --unstuck_frames_;
         if (detour_frames_ > 0) --detour_frames_;
@@ -290,27 +298,31 @@ BotState BotBrain::choose_state(const PlayerObservation& me, const std::array<Pl
         }
     }
 
-    // Pre-engagement and critical low-ink gating: refill in ink rather than pushing dry!
-    const float refill_resume_target = weapon_needs_charge(wp_) ? 0.80f : 0.78f;
-    const float low_ink_trig =
-        (cur_learned_ && cur_imit_w_ > 0.01f)
-            ? std::clamp(0.22f * (1.0f - cur_imit_w_) + cur_learned_->learned_refill_ink_thresh * cur_imit_w_, 0.16f,
-                         0.42f)
-            : 0.22f;
-    if (state_ == BotState::RefillInk && me.ink_norm < refill_resume_target) {
-        return BotState::RefillInk;
-    }
-    if (me.ink_norm < low_ink_trig &&
-        !(sense.visible_enemy_slot >= 0 && sense.threat_dist < 4.5f * ws && me.ink_norm >= 0.08f)) {
-        return BotState::RefillInk;
-    }
-    if (me.ink_norm < wp_.min_engage_ink && state_ != BotState::EngageEnemy &&
-        !(sense.visible_enemy_slot >= 0 && sense.threat_dist < 5.0f * ws && me.ink_norm >= 0.08f)) {
-        return BotState::RefillInk;
+    // Pre-engagement and critical low-ink gating: refill in ink rather than pushing dry (never stall active specials)!
+    if (!me.special_active) {
+        const float refill_resume_target = weapon_needs_charge(wp_) ? 0.80f : 0.78f;
+        const float low_ink_trig =
+            (cur_learned_ && cur_imit_w_ > 0.01f)
+                ? std::clamp(0.22f * (1.0f - cur_imit_w_) + cur_learned_->learned_refill_ink_thresh * cur_imit_w_, 0.16f,
+                             0.42f)
+                : 0.22f;
+        if (state_ == BotState::RefillInk && me.ink_norm < refill_resume_target) {
+            return BotState::RefillInk;
+        }
+        if (me.ink_norm < low_ink_trig &&
+            !(sense.visible_enemy_slot >= 0 && sense.threat_dist < 4.5f * ws && me.ink_norm >= 0.08f)) {
+            return BotState::RefillInk;
+        }
+        if (me.ink_norm < wp_.min_engage_ink && state_ != BotState::EngageEnemy &&
+            !(sense.visible_enemy_slot >= 0 && sense.threat_dist < 5.0f * ws && me.ink_norm >= 0.08f)) {
+            return BotState::RefillInk;
+        }
     }
 
     // Critical damage OR outnumbered 1v2+ disengage -> tactical retreat & ink swim heal
-    const float retreat_cap = profile.retreat_damage_thresh * caution_bias_;
+    // Chargers play tighter backline survival to avoid dropping anchor presence.
+    const float class_retreat_mult = (wp_.wclass == WeaponClass::Charger) ? 0.82f : 1.0f;
+    const float retreat_cap = profile.retreat_damage_thresh * caution_bias_ * class_retreat_mult;
     const bool outnumbered_danger = (sense.nearby_enemies_count >= 2 && sense.nearby_allies_count == 0 &&
                                      me.damage >= 28.0f && profile.cover_strafe_skill >= 0.50f);
     if ((me.damage >= retreat_cap || outnumbered_danger) && !me.special_active) {
@@ -340,22 +352,44 @@ BotState BotBrain::choose_state(const PlayerObservation& me, const std::array<Pl
         return BotState::AmbushHide;
     }
 
-    // Teammate distress assist
+    // Teammate distress assist or Wingman / Rally follow
     if (directive.assist_ally_slot >= 0 && sense.visible_enemy_slot < 0 && profile.teamwork_weight >= 0.45f) {
         return BotState::AssistTeammate;
     }
+    if (directive.follow_ally_slot >= 0 && directive.follow_ally_slot < 8 && sense.visible_enemy_slot < 0) {
+        const auto& follow_ally = obs[static_cast<size_t>(directive.follow_ally_slot)];
+        if (follow_ally.valid && follow_ally.alive) {
+            const float follow_d = me.pos.dist_xz(follow_ally.pos);
+            const float min_follow_d = directive.rally_to_ally ? (6.5f * ws) : (11.0f * ws);
+            if (directive.rally_to_ally || follow_d > min_follow_d) {
+                return BotState::AssistTeammate;
+            }
+        }
+    }
 
-    // Engage visible enemy inside weapon tactical reach
-    const float imit_agg = (cur_learned_ && cur_imit_w_ > 0.01f)
-                               ? (1.0f * (1.0f - cur_imit_w_) + cur_learned_->learned_aggression * cur_imit_w_)
-                               : 1.0f;
+    // Engage visible enemy inside weapon tactical reach (floor imit_agg at 0.95 so bots stay assertive in mid)
+    float imit_agg = (cur_learned_ && cur_imit_w_ > 0.01f)
+                         ? std::clamp(1.0f * (1.0f - cur_imit_w_) + cur_learned_->learned_aggression * cur_imit_w_,
+                                      0.95f, 1.45f)
+                         : 1.0f;
+    if (wp_.wclass == WeaponClass::Charger) {
+        imit_agg *= 0.90f;
+    }
     if (sense.visible_enemy_slot >= 0) {
-        const float engage_cap =
-            wp_.effective_range * ws * (1.24f + 0.18f * profile.cover_strafe_skill) * aggression_bias_ * imit_agg;
+        const auto& enemy = obs[static_cast<size_t>(sense.visible_enemy_slot)];
+        const float role_agg = (role_ == TeamRole::MidSkirmisher) ? 1.15f : 1.0f;
+        const bool hunt_kill =
+            (enemy.damage >= 35.0f) || (directive.focus_enemy_slot == sense.visible_enemy_slot);
+        const float hunt_mult = hunt_kill ? 1.20f : 1.0f;
+        float engage_cap = wp_.effective_range * ws * (1.24f + 0.18f * profile.cover_strafe_skill) *
+                           aggression_bias_ * imit_agg * role_agg * hunt_mult;
+        if (me.special_active && wp_.special == SpecialWeaponKind::Inkzooka) {
+            engage_cap = std::max(engage_cap, 42.0f * ws);
+        }
         if (sense.threat_dist <= engage_cap) {
             if (role_ == TeamRole::Flanker && sense.threat_dist > wp_.preferred_max_dist * ws * 1.05f &&
                 (wp_.wclass == WeaponClass::Roller || wp_.wclass == WeaponClass::Brush) &&
-                eff_foot == InkSample::Friendly) {
+                eff_foot == InkSample::Friendly && !(me.special_active && wp_.special == SpecialWeaponKind::Kraken)) {
                 return BotState::FlankEnemy;
             }
             return BotState::EngageEnemy;
@@ -374,11 +408,12 @@ BotState BotBrain::choose_state(const PlayerObservation& me, const std::array<Pl
         (!nav.nodes().empty() && spawn_idx < static_cast<int>(nav.nodes().size()) &&
          me.pos.dist_xz(nav.nodes()[static_cast<size_t>(spawn_idx)].pos) < 0.24f * nav.half_len());
 
-    if (!near_spawn_pad && sense.has_unpainted_target && nav.rule() == BattleRule::TurfWar &&
-        (role_ == TeamRole::TurfPainter || profile.turf_priority >= 0.50f || eff_foot != InkSample::Friendly)) {
-        return BotState::PaintTurf;
-    }
-    if (!near_spawn_pad && nav.rule() == BattleRule::TurfWar && role_ == TeamRole::TurfPainter) {
+    // Keep MidSkirmisher & Flanker committed to their roles instead of hijacking everyone into PaintTurf!
+    const float paint_r = weapon_paint_rating(wp_);
+    if (!near_spawn_pad && nav.rule() == BattleRule::TurfWar &&
+        (role_ == TeamRole::TurfPainter ||
+         (cur_match_progress_ > 0.75f && paint_r >= 0.85f && role_ != TeamRole::MidSkirmisher &&
+          role_ != TeamRole::Flanker))) {
         return BotState::PaintTurf;
     }
     return BotState::AdvanceObjective;
@@ -408,11 +443,13 @@ Vec3 BotBrain::compute_aim_direction(const PlayerObservation& me, const PlayerOb
         const float travel_time = dist / std::max(wp_.projectile_speed * ws, 18.0f * ws);
         Vec3 predicted = target->pos + target->vel * (travel_time * profile.target_lead_factor);
 
-        // Chest-height target + ballistic gravity arc compensation (+ extra loft when Sloshing over cover!)
+        // Chest-height target + ballistic gravity arc compensation (+ extra loft when Sloshing over cover/high ground!)
         float chest_lift = (wp_.wclass == WeaponClass::Charger) ? (0.45f * ws) : (0.75f * ws);
         float arc_lift = dist * wp_.gravity_arc + chest_lift;
         if (!sense.has_direct_los && wp_.can_arc_over_cover && sense.target_behind_low_cover) {
             arc_lift += (ws > 2.5f) ? 24.0f : 2.8f;
+        } else if (wp_.wclass == WeaponClass::Slosher && sense.threat_has_height_adv) {
+            arc_lift += (ws > 2.5f) ? 16.0f : 1.8f;
         }
         predicted.y += arc_lift;
 
@@ -442,6 +479,8 @@ Vec3 BotBrain::compute_aim_direction(const PlayerObservation& me, const PlayerOb
                                  ? (sense.last_known_enemy_pos + Vec3{0.0f, (ws > 2.5f) ? 24.0f : 2.8f, 0.0f})
                                  : (sense.last_known_enemy_pos + Vec3{0.0f, 0.75f * ws, 0.0f});
         desired = (look_pt - me.pos).normalized(current_aim_);
+    } else if (!target && hit_alert_frames_ > 0 && has_hit_alert_dir_ && state_ != BotState::RetreatHeal) {
+        desired = hit_alert_dir_;
     } else if (state_ == BotState::PaintTurf || near_zone_sweep) {
         Vec3 fwd = (move_dir.length_xz() > 0.15f) ? move_dir.normalized_xz()
                                                   : nav.alpha_to_bravo_dir() * (team_ == 0 ? 1.0f : -1.0f);
@@ -531,9 +570,9 @@ bool BotBrain::should_fire_weapon(const PlayerObservation& me, const PlayerObser
     }
 
     if (state_ == BotState::EngageEnemy) {
-        const bool can_shoot_this_target = sense.has_direct_los ||
-                                           (wp_.can_arc_over_cover && sense.target_behind_low_cover) ||
-                                           (wp_.splash_radius > 2.0f && sense.target_near_corner);
+        const bool can_shoot_this_target =
+            sense.has_direct_los || (wp_.can_arc_over_cover && sense.target_behind_low_cover) ||
+            (wp_.splash_radius > 2.0f && (sense.target_near_corner || sense.target_behind_low_cover));
 
         // Chargers: hold trigger to charge (even while behind cover!), release (`false`) on clear aligned LOS
         if (wp_.wclass == WeaponClass::Charger) {
@@ -579,19 +618,35 @@ bool BotBrain::should_fire_weapon(const PlayerObservation& me, const PlayerObser
         if (wp_.wclass == WeaponClass::Charger || wp_.wclass == WeaponClass::Splatling) {
             return (fire_phase_frames_ % 28) < 22;
         }
-        if (wp_.wclass == WeaponClass::Shooter || wp_.wclass == WeaponClass::Roller) return true;
+        if (wp_.wclass == WeaponClass::Shooter) return true;
+        if (wp_.wclass == WeaponClass::Roller) {
+            // Safe open turf: hold ZR to roll wide paths; contested zones/nearby threats: horizontal flick cycles!
+            if (!near_zone_sweep && !directive.paint_zone_interior && sense.nearby_enemies_count == 0) {
+                return true;
+            }
+            return ph < wp_.burst_hold_frames;
+        }
         return ph < wp_.burst_hold_frames;
     }
 
-    if (state_ == BotState::AdvanceObjective || state_ == BotState::FlankEnemy || state_ == BotState::Unstuck) {
+    if (state_ == BotState::AdvanceObjective || state_ == BotState::FlankEnemy || state_ == BotState::Unstuck ||
+        state_ == BotState::RetreatHeal) {
+        // Brushes hold ZR to brush-sprint across non-friendly ink when flanking, pushing, or escaping enemy ink
+        const bool need_escape_sprint = (state_ == BotState::RetreatHeal) ? (eff_foot != InkSample::Friendly) :
+                                        (eff_foot != InkSample::Friendly || sense.ahead_short != InkSample::Friendly);
+        if (wp_.wclass == WeaponClass::Brush && state_ != BotState::Unstuck && need_escape_sprint &&
+            me.ink_norm >= 0.20f) {
+            return true;
+        }
+        if (state_ == BotState::RetreatHeal) {
+            return false;
+        }
         // Real paint-then-swim: never silently walk over unpainted or enemy ground!
         if (eff_foot != InkSample::Friendly) {
             if (wp_.wclass == WeaponClass::Charger || wp_.wclass == WeaponClass::Splatling) {
                 return (fire_phase_frames_ % 26) < 20;
             }
-            return (wp_.wclass == WeaponClass::Shooter || wp_.wclass == WeaponClass::Roller)
-                       ? true
-                       : (ph < wp_.burst_hold_frames);
+            return (wp_.wclass == WeaponClass::Shooter) ? true : (ph < wp_.burst_hold_frames);
         }
         if (swim_commit_frames_ > 0 && state_ != BotState::Unstuck) {
             return false;
@@ -600,7 +655,7 @@ bool BotBrain::should_fire_weapon(const PlayerObservation& me, const PlayerObser
             if (state_ == BotState::Unstuck) {
                 return ph < wp_.burst_hold_frames;
             }
-            return (ink_swim_cycle_ % 30) < 22;
+            return (wp_.wclass == WeaponClass::Roller) ? (ph < wp_.burst_hold_frames) : ((ink_swim_cycle_ % 30) < 22);
         }
         return false;
     }
@@ -610,39 +665,94 @@ bool BotBrain::should_fire_weapon(const PlayerObservation& me, const PlayerObser
 bool BotBrain::should_use_sub(const PlayerObservation& me, const PlayerObservation* target,
                               const BotSenseSnapshot& sense, const TeamDirective& directive, const StageNavigator& nav,
                               const DifficultyProfile& profile) {
-    // Enforce exact ink cost + remaining combat reserve so a sub throw never drains the tank empty
-    const float min_ink_for_sub = sub_weapon_ink_cost(wp_.sub) + wp_.min_engage_ink * 0.75f;
-    if (!me.alive || sub_cooldown_frames_ > 0 || me.ink_norm < min_ink_for_sub) return false;
-    if (state_ == BotState::RefillInk || state_ == BotState::RetreatHeal || state_ == BotState::AmbushHide)
-        return false;
+    if (!me.alive || sub_cooldown_frames_ > 0) return false;
+    if (state_ == BotState::RefillInk || state_ == BotState::AmbushHide) return false;
+    if (me.special_active && wp_.special != SpecialWeaponKind::BombRush) return false;
 
     const float ws = std::max(1.0f, nav.world_scale());
+    const InkSample eff_foot = effective_underfoot(sense);
+    const bool near_zone = is_in_splat_zone_box(me.pos, directive, ws, 2.5f);
+
+    // Bomb Rush grants unlimited zero-ink sub throws while active
+    if (me.special_active && wp_.special == SpecialWeaponKind::BombRush) {
+        return (target != nullptr) || directive.paint_zone_interior || directive.pop_rainmaker_barrier || near_zone ||
+               (eff_foot != InkSample::Friendly);
+    }
+
+    // Burst Bomb emergency enemy-ink escape feet-splat even while retreating
+    if (state_ == BotState::RetreatHeal) {
+        return (wp_.sub == SubWeaponKind::BurstBomb && eff_foot == InkSample::Enemy && me.ink_norm >= 0.45f);
+    }
+
+    // Enforce exact ink cost + remaining combat reserve so a sub throw never drains the tank empty
+    const float min_ink_for_sub = sub_weapon_ink_cost(wp_.sub) + wp_.min_engage_ink * 0.75f;
+    if (me.ink_norm < min_ink_for_sub) return false;
+
+    const float team_sign = (team_ == 0) ? 1.0f : -1.0f;
+    const float rel_u =
+        dot_xz(me.pos - nav.stage_center(), nav.alpha_to_bravo_dir()) * team_sign / std::max(1.0f, nav.half_len());
+
     if (wp_.sub == SubWeaponKind::Sprinkler) {
-        if ((sense.underfoot == InkSample::Neutral || directive.paint_zone_interior) &&
-            profile.sub_usage_skill >= 0.45f) {
-            return true;
-        }
-        return false;
+        const bool want_paint = (eff_foot == InkSample::Neutral) || directive.paint_zone_interior ||
+                                (role_ == TeamRole::TurfPainter && cur_match_progress_ < 0.35f && rel_u < 0.1f);
+        return want_paint && profile.sub_usage_skill >= 0.40f;
     }
     if (wp_.sub == SubWeaponKind::Beakon) {
-        return !target && sense.underfoot == InkSample::Friendly && profile.sub_usage_skill >= 0.50f &&
-               (next_rng() % 20u) == 0u;
+        return !target && eff_foot == InkSample::Friendly && rel_u > -0.35f && rel_u < 0.55f &&
+               profile.sub_usage_skill >= 0.45f && (next_rng() % 16u) == 0u;
+    }
+    if (wp_.sub == SubWeaponKind::TimerTrap) {
+        const bool trap_spot = directive.paint_zone_interior || directive.protect_zone ||
+                               directive.ride_or_escort_objective || (std::abs(rel_u) < 0.45f);
+        return eff_foot == InkSample::Friendly && trap_spot && profile.sub_usage_skill >= 0.40f &&
+               (next_rng() % 18u) == 0u;
     }
     if (wp_.sub == SubWeaponKind::SplashWall) {
-        return target && sense.has_direct_los && sense.enemy_aiming_at_me && sense.threat_dist >= 6.0f * ws &&
-               sense.threat_dist <= 18.0f * ws && profile.sub_usage_skill >= 0.45f;
+        const bool block_duel = target && sense.has_direct_los && sense.enemy_aiming_at_me &&
+                                sense.threat_dist >= 6.0f * ws && sense.threat_dist <= 20.0f * ws;
+        const bool hold_point = (directive.hold_choke_ahead || directive.protect_zone) && target &&
+                                sense.threat_dist >= 6.0f * ws && sense.threat_dist <= 22.0f * ws;
+        return (block_duel || hold_point) && profile.sub_usage_skill >= 0.40f;
+    }
+    if (wp_.sub == SubWeaponKind::Seeker) {
+        if (!target || !sense.has_direct_los) return false;
+        if (sense.threat_dist < 8.0f * ws || sense.threat_dist > 24.0f * ws) return false;
+        if (std::abs(target->pos.y - me.pos.y) >= 3.0f * ws) return false;
+        return (next_rng() % 100u) < static_cast<uint32_t>(20.0f + profile.sub_usage_skill * 32.0f);
     }
     if (directive.pop_rainmaker_barrier && me.pos.dist_xz(directive.objective_pos) < 18.0f * ws &&
         wp_.sub != SubWeaponKind::PointSensor) {
-        return profile.sub_usage_skill >= 0.45f;
+        return profile.sub_usage_skill >= 0.40f;
+    }
+    if (wp_.sub == SubWeaponKind::SuctionBomb &&
+        (directive.paint_zone_interior || directive.protect_zone || directive.ride_or_escort_objective) &&
+        me.pos.dist_xz(directive.objective_pos) >= 7.0f * ws &&
+        me.pos.dist_xz(directive.objective_pos) <= 22.0f * ws) {
+        return (next_rng() % 100u) < static_cast<uint32_t>(18.0f + profile.sub_usage_skill * 30.0f);
+    }
+    if (wp_.sub == SubWeaponKind::PointSensor &&
+        (sense.last_known_enemy_slot >= 0 || (target && !sense.has_direct_los)) && sense.threat_dist <= 26.0f * ws) {
+        return (next_rng() % 100u) < static_cast<uint32_t>(22.0f + profile.sub_usage_skill * 35.0f);
+    }
+    if (wp_.sub == SubWeaponKind::Disruptor && target && sense.threat_dist >= 6.0f * ws &&
+        sense.threat_dist <= 18.0f * ws) {
+        const uint32_t chance =
+            static_cast<uint32_t>((target->damage < 40.0f ? 28.0f : 14.0f) + profile.sub_usage_skill * 24.0f);
+        return (next_rng() % 100u) < chance;
+    }
+    if (wp_.sub == SubWeaponKind::BurstBomb && target && sense.threat_dist >= 4.0f * ws &&
+        sense.threat_dist <= 18.0f * ws) {
+        const uint32_t chance =
+            static_cast<uint32_t>((target->damage >= 30.0f ? 40.0f : 18.0f) + profile.sub_usage_skill * 28.0f);
+        return (next_rng() % 100u) < chance;
     }
     if (!target && sense.last_known_enemy_slot >= 0 &&
-        (wp_.sub == SubWeaponKind::PointSensor || wp_.sub == SubWeaponKind::SplatBomb ||
-         wp_.sub == SubWeaponKind::SuctionBomb || wp_.sub == SubWeaponKind::BurstBomb)) {
+        (wp_.sub == SubWeaponKind::SplatBomb || wp_.sub == SubWeaponKind::SuctionBomb ||
+         wp_.sub == SubWeaponKind::BurstBomb)) {
         return (next_rng() % 100u) < static_cast<uint32_t>(profile.sub_usage_skill * 28.0f);
     }
-    if (!target || sense.threat_dist > 26.0f * ws || sense.threat_dist < 4.0f * ws) return false;
-    const uint32_t chance = static_cast<uint32_t>(profile.sub_usage_skill * 24.0f);
+    if (!target || sense.threat_dist > 22.0f * ws || sense.threat_dist < 5.0f * ws) return false;
+    const uint32_t chance = static_cast<uint32_t>(profile.sub_usage_skill * 26.0f);
     return (next_rng() % 100u) < chance;
 }
 
@@ -653,8 +763,11 @@ bool BotBrain::should_use_special(const PlayerObservation& me, const PlayerObser
     if (wp_.special == SpecialWeaponKind::Inkstrike) return false; // Never trigger GamePad touch lock
 
     const float ws = std::max(1.0f, nav.world_scale());
+    const bool emergency_tank_refill =
+        (me.ink_norm < 0.25f && target != nullptr && sense.threat_dist < 18.0f * ws);
 
     if (wp_.special == SpecialWeaponKind::Bubbler || wp_.special == SpecialWeaponKind::Kraken) {
+        if (emergency_tank_refill) return true;
         if (profile.special_timing_skill < 0.40f) {
             return (next_rng() % 20u) == 0u;
         }
@@ -664,18 +777,31 @@ bool BotBrain::should_use_special(const PlayerObservation& me, const PlayerObser
     }
 
     if (wp_.special == SpecialWeaponKind::Echolocator) {
+        if (emergency_tank_refill) return true;
         return sense.enemies_alive >= 2 && sense.allies_alive >= 1;
     }
 
     if (wp_.special == SpecialWeaponKind::BombRush) {
+        if (emergency_tank_refill) return true;
         const bool hot_zone = directive.pop_rainmaker_barrier || directive.paint_zone_interior ||
                               (target != nullptr && sense.threat_dist < 26.0f * ws);
-        return hot_zone && ((next_rng() % 100u) < static_cast<uint32_t>(35.0f + profile.special_timing_skill * 55.0f));
+        return hot_zone &&
+               ((next_rng() % 100u) < static_cast<uint32_t>(35.0f + profile.special_timing_skill * 55.0f));
     }
 
-    // Inkzooka / Killer Wail: require open sightline (never waste straight into a wall) or objective group
-    const bool clear_shot = (target != nullptr && sense.has_direct_los && sense.threat_dist < 32.0f * ws);
-    const bool obj_pressure = directive.pop_rainmaker_barrier && me.pos.dist_xz(directive.objective_pos) < 26.0f * ws;
+    if (wp_.special == SpecialWeaponKind::KillerWail) {
+        // Killer Wail pierces all walls across the map: fire at tracked/hidden foes, anchors, or objectives!
+        const bool tracked_enemy = (target != nullptr || sense.last_known_enemy_slot >= 0);
+        const bool obj_pressure = (directive.pop_rainmaker_barrier || directive.paint_zone_interior ||
+                                   directive.protect_zone || directive.ride_or_escort_objective) &&
+                                  me.pos.dist_xz(directive.objective_pos) < 38.0f * ws;
+        return (tracked_enemy || obj_pressure) &&
+               ((next_rng() % 100u) < static_cast<uint32_t>(32.0f + profile.special_timing_skill * 58.0f));
+    }
+
+    // Inkzooka: requires open sightline (avoid blasting straight into a wall) or Rainmaker barrier
+    const bool clear_shot = (target != nullptr && sense.has_direct_los && sense.threat_dist < 38.0f * ws);
+    const bool obj_pressure = directive.pop_rainmaker_barrier && me.pos.dist_xz(directive.objective_pos) < 28.0f * ws;
     return (clear_shot || obj_pressure) &&
            ((next_rng() % 100u) < static_cast<uint32_t>(30.0f + profile.special_timing_skill * 60.0f));
 }
@@ -703,6 +829,9 @@ BotControlOutput BotBrain::tick(const std::array<PlayerObservation, 8>& obs, con
     role_ = directive.role;
 
     if (sub_cooldown_frames_ > 0) --sub_cooldown_frames_;
+    if (me.special_active && wp_.special == SpecialWeaponKind::BombRush && sub_cooldown_frames_ > 14) {
+        sub_cooldown_frames_ = 0;
+    }
     if (special_cooldown_frames_ > 0) --special_cooldown_frames_;
     if (jump_cooldown_frames_ > 0) --jump_cooldown_frames_;
     if (spawn_superjump_check_frames_ > 0) --spawn_superjump_check_frames_;
@@ -728,12 +857,20 @@ BotControlOutput BotBrain::tick(const std::array<PlayerObservation, 8>& obs, con
         ambush_frames_ = 0;
         detour_frames_ = 0;
         unstuck_frames_ = 0;
+        prev_damage_ = 0.0f;
+        hit_alert_frames_ = 0;
+        has_hit_alert_dir_ = false;
         path_.clear();
+        world_path_.clear();
+        world_path_idx_ = 0;
         return out;
     }
 
     if (!prev_alive_ && me.alive) {
         prev_alive_ = true;
+        prev_damage_ = me.damage;
+        hit_alert_frames_ = 0;
+        has_hit_alert_dir_ = false;
         if (!has_entered_match_) {
             has_entered_match_ = true;
             spawn_superjump_check_frames_ = (frame_num > 300u) ? 60 : 0;
@@ -741,6 +878,12 @@ BotControlOutput BotBrain::tick(const std::array<PlayerObservation, 8>& obs, con
             spawn_superjump_check_frames_ = 60;
         }
     }
+
+    if (hit_alert_frames_ > 0) --hit_alert_frames_;
+    if (me.damage > prev_damage_ + 2.0f) {
+        hit_alert_frames_ = 45;
+    }
+    prev_damage_ = me.damage;
 
     update_unstuck_detector(me, sense, directive, nav, dt);
     state_ = choose_state(me, obs, sense, directive, nav, profile);
@@ -780,6 +923,23 @@ BotControlOutput BotBrain::tick(const std::array<PlayerObservation, 8>& obs, con
                                           ? &obs[static_cast<size_t>(sense.visible_enemy_slot)]
                                           : nullptr;
 
+    has_hit_alert_dir_ = false;
+    if (hit_alert_frames_ > 0 && !target && state_ != BotState::RetreatHeal) {
+        float best_ed = 28.0f * ws;
+        Vec3 best_dir = nav.alpha_to_bravo_dir() * ((team_ == 0) ? 1.0f : -1.0f);
+        for (int s = 0; s < 8; ++s) {
+            const auto& eo = obs[static_cast<size_t>(s)];
+            if (!eo.valid || eo.team == team_ || !eo.alive) continue;
+            const float d = me.pos.dist(eo.pos);
+            if (d < best_ed) {
+                best_ed = d;
+                best_dir = (eo.pos - me.pos).normalized_xz(best_dir);
+            }
+        }
+        hit_alert_dir_ = (best_dir + Vec3{0.0f, -0.08f, 0.0f}).normalized();
+        has_hit_alert_dir_ = true;
+    }
+
     // Ambush hide: stay submerged & motionless waiting to strike
     if (state_ == BotState::AmbushHide) {
         out.move_dir = {0.0f, 0.0f, 0.0f};
@@ -793,6 +953,8 @@ BotControlOutput BotBrain::tick(const std::array<PlayerObservation, 8>& obs, con
     // Determine desired movement destination
     Vec3 dest = directive.objective_pos;
     bool using_astar_nav = false;
+    bool use_world_nav = false;
+    Vec3 nav_goal = directive.objective_pos;
     bool roller_rush_close = false;
     const int home_node = (team_ == 0) ? 3 : 15;
     const Vec3 home_pos = (home_node < static_cast<int>(nav.nodes().size()))
@@ -804,12 +966,24 @@ BotControlOutput BotBrain::tick(const std::array<PlayerObservation, 8>& obs, con
     } else if (state_ == BotState::RetreatHeal) {
         // Break LOS immediately behind cover if threatened, otherwise fall back toward friendly home node
         dest = (sense.has_cover_pos && sense.has_direct_los) ? sense.cover_pos : home_pos;
-    } else if (state_ == BotState::AssistTeammate && directive.assist_ally_slot >= 0) {
-        const Vec3& ally_pos = obs[static_cast<size_t>(directive.assist_ally_slot)].pos;
-        const Vec3 to_ally = (ally_pos - me.pos).normalized_xz({0.0f, 0.0f, 1.0f});
-        const Vec3 cross_side{-to_ally.z * static_cast<float>(strafe_sign_), 0.0f,
-                              to_ally.x * static_cast<float>(strafe_sign_)};
-        dest = ally_pos + cross_side * (5.5f * ws);
+    } else if (state_ == BotState::AssistTeammate &&
+               (directive.assist_ally_slot >= 0 || directive.follow_ally_slot >= 0)) {
+        const int ally_s = (directive.follow_ally_slot >= 0) ? directive.follow_ally_slot : directive.assist_ally_slot;
+        const auto& ally = obs[static_cast<size_t>(ally_s)];
+        const Vec3 team_fwd = nav.alpha_to_bravo_dir() * ((team_ == 0) ? 1.0f : -1.0f);
+        const Vec3 ally_fwd = ally.forward.normalized_xz(team_fwd);
+        const Vec3 ally_side{-ally_fwd.z, 0.0f, ally_fwd.x};
+        const float side_sign = ((slot_ & 1) != 0) ? 1.0f : -1.0f;
+        const Vec3 ally_target =
+            nav.clamp_safe_pos(ally.pos + ally_fwd * (4.5f * ws) + ally_side * (side_sign * 4.5f * ws));
+        if (nav.has_kcl_navgrid() &&
+            (me.pos.dist_xz(ally_target) > 7.5f * ws || !nav.is_kcl_segment_clear(me.pos, ally_target))) {
+            using_astar_nav = true;
+            use_world_nav = true;
+            nav_goal = ally_target;
+        } else {
+            dest = ally_target;
+        }
     } else if (state_ == BotState::EngageEnemy && target) {
         const Vec3 to_t = target->pos - me.pos;
         const float d = to_t.length_xz();
@@ -828,10 +1002,25 @@ BotControlOutput BotBrain::tick(const std::array<PlayerObservation, 8>& obs, con
 
         if (charging_cover) {
             dest = sense.cover_pos;
+        } else if (me.special_active && wp_.special == SpecialWeaponKind::Kraken) {
+            // Kraken charges straight onto enemies without retreating or respecting normal spacing
+            dest = target->pos;
         } else if (!sense.has_direct_los && !(wp_.can_arc_over_cover && sense.target_behind_low_cover) &&
+                   !(wp_.splash_radius > 2.0f && (sense.target_near_corner || sense.target_behind_low_cover)) &&
+                   !(me.special_active && wp_.special == SpecialWeaponKind::KillerWail) &&
                    sense.has_peek_pos) {
             // Corner-peek step out to regain LOS instead of shooting into a solid wall
             dest = sense.peek_pos;
+        } else if (wp_.wclass == WeaponClass::Blaster) {
+            const float blast_min = wp_.effective_range * 0.68f * ws;
+            const float blast_max = wp_.effective_range * 0.96f * ws;
+            if (d < blast_min) {
+                dest = me.pos - fwd * (7.0f * ws) + side * (5.5f * ws * profile.cover_strafe_skill);
+            } else if (d > blast_max) {
+                dest = target->pos + side * (3.5f * ws * profile.cover_strafe_skill);
+            } else {
+                dest = me.pos + side * (6.5f * ws * (0.30f + profile.cover_strafe_skill));
+            }
         } else if ((wp_.wclass == WeaponClass::Roller || wp_.wclass == WeaponClass::Brush) &&
                    d > wp_.preferred_max_dist * ws * 1.10f) {
             dest = target->pos;
@@ -844,7 +1033,14 @@ BotControlOutput BotBrain::tick(const std::array<PlayerObservation, 8>& obs, con
             dest = me.pos + side * (6.5f * ws * (0.25f + profile.cover_strafe_skill));
         }
     } else if (state_ == BotState::EngageEnemy && !target && sense.last_known_enemy_slot >= 0) {
-        dest = sense.has_peek_pos ? sense.peek_pos : sense.last_known_enemy_pos;
+        const Vec3 e_pt = sense.has_peek_pos ? sense.peek_pos : sense.last_known_enemy_pos;
+        if (nav.has_kcl_navgrid() && (me.pos.dist_xz(e_pt) > 7.0f * ws || !nav.is_kcl_segment_clear(me.pos, e_pt))) {
+            using_astar_nav = true;
+            use_world_nav = true;
+            nav_goal = e_pt;
+        } else {
+            dest = e_pt;
+        }
     } else if (directive.pop_rainmaker_barrier && state_ == BotState::AdvanceObjective &&
                me.pos.dist_xz(directive.objective_pos) < 18.0f * ws) {
         // Hold angularly spread standoff around exploding Rainmaker shield while shooting it
@@ -891,37 +1087,67 @@ BotControlOutput BotBrain::tick(const std::array<PlayerObservation, 8>& obs, con
             }
         }
 
-        int goal_node = directive.goal_node;
-        const bool goal_blacklisted = (goal_node == blacklisted_node_ && nav.nodes().size() > 8);
-        const bool arrived_goal = (!path_.empty() && path_idx_ + 1 >= path_.size() &&
+        const bool hunt_active =
+            !directive.has_live_objective_pos && directive.has_hunt_target &&
+            (role_ == TeamRole::MidSkirmisher || role_ == TeamRole::Flanker ||
+             (role_ == TeamRole::TurfPainter && cur_match_progress_ >= 0.35f));
+
+        int goal_node = hunt_active ? nav.find_nearest_node(directive.hunt_target_pos) : directive.goal_node;
+        const bool goal_blacklisted = (!hunt_active && goal_node == blacklisted_node_ && nav.nodes().size() > 8);
+        const bool arrived_goal = (!hunt_active && !path_.empty() && path_idx_ + 1 >= path_.size() &&
                                    me.pos.dist_xz(nav.nodes()[static_cast<size_t>(path_.back())].pos) < 6.5f * ws);
         if (goal_blacklisted || arrived_goal) {
             goal_node = nav.pick_goal_node(
-                role_, team_, goal_blacklisted ? -directive.assigned_lane : directive.assigned_lane, 0.65f, profile,
-                eff_crowd, (frame_num / 45u) ^ static_cast<uint32_t>(slot_ * 131 + unstuck_count_));
+                role_, team_, goal_blacklisted ? -directive.assigned_lane : directive.assigned_lane,
+                cur_match_progress_, profile, eff_crowd,
+                (frame_num / 45u) ^ static_cast<uint32_t>(slot_ * 131 + unstuck_count_));
             cached_goal_node_ = -1;
         }
 
-        if (path_.empty() || cached_goal_node_ != goal_node || (frame_num - last_path_frame_) >= 90u) {
-            const int cur_node = nav.find_nearest_node(me.pos);
-            path_ = nav.find_path_astar(cur_node, goal_node, team_, eff_crowd, &danger_pen);
-            path_idx_ = 0;
-            if (path_.size() >= 2) {
-                const Vec3& p0 = nav.nodes()[static_cast<size_t>(path_[0])].pos;
-                const Vec3& p1 = nav.nodes()[static_cast<size_t>(path_[1])].pos;
-                if (dot_xz(p1 - p0, me.pos - p0) >= -2.0f * ws || me.pos.dist_xz(p1) <= p0.dist_xz(p1)) {
-                    path_idx_ = 1;
+        if (nav.has_kcl_navgrid()) {
+            use_world_nav = true;
+            nav_goal = hunt_active ? directive.hunt_target_pos : nav.nodes()[static_cast<size_t>(goal_node)].pos;
+        } else {
+            if (path_.empty() || cached_goal_node_ != goal_node || (frame_num - last_path_frame_) >= 90u) {
+                const int cur_node = nav.find_nearest_node(me.pos);
+                path_ = nav.find_path_astar(cur_node, goal_node, team_, eff_crowd, &danger_pen);
+                path_idx_ = 0;
+                if (path_.size() >= 2) {
+                    const Vec3& p0 = nav.nodes()[static_cast<size_t>(path_[0])].pos;
+                    const Vec3& p1 = nav.nodes()[static_cast<size_t>(path_[1])].pos;
+                    if (dot_xz(p1 - p0, me.pos - p0) >= -2.0f * ws || me.pos.dist_xz(p1) <= p0.dist_xz(p1)) {
+                        path_idx_ = 1;
+                    }
                 }
+                cached_goal_node_ = goal_node;
+                last_path_frame_ = frame_num;
             }
-            cached_goal_node_ = goal_node;
-            last_path_frame_ = frame_num;
+            while (path_idx_ + 1 < path_.size() &&
+                   me.pos.dist_xz(nav.nodes()[static_cast<size_t>(path_[path_idx_])].pos) < 6.0f * ws) {
+                ++path_idx_;
+            }
+            if (path_idx_ < path_.size()) {
+                dest = nav.nodes()[static_cast<size_t>(path_[path_idx_])].pos;
+            }
         }
-        while (path_idx_ + 1 < path_.size() &&
-               me.pos.dist_xz(nav.nodes()[static_cast<size_t>(path_[path_idx_])].pos) < 6.0f * ws) {
-            ++path_idx_;
+    }
+
+    if (use_world_nav && nav.has_kcl_navgrid()) {
+        const Vec3* avoid_ptr = (death_avoid_frames_ > 0) ? &last_death_pos_ : nullptr;
+        if (world_path_.empty() || nav_goal.dist_xz(cached_world_goal_) > 6.0f * ws ||
+            (frame_num - last_world_path_frame_) >= 45u) {
+            world_path_ = nav.find_kcl_path(me.pos, nav_goal, avoid_ptr, 16.0f * ws);
+            world_path_idx_ = 0;
+            cached_world_goal_ = nav_goal;
+            last_world_path_frame_ = frame_num;
         }
-        if (path_idx_ < path_.size()) {
-            dest = nav.nodes()[static_cast<size_t>(path_[path_idx_])].pos;
+        const float wp_reach = (ws > 2.5f) ? 34.0f : 3.6f;
+        while (world_path_idx_ + 1 < world_path_.size() &&
+               me.pos.dist_xz(world_path_[world_path_idx_]) < wp_reach) {
+            ++world_path_idx_;
+        }
+        if (world_path_idx_ < world_path_.size()) {
+            dest = world_path_[world_path_idx_];
         }
     }
 
@@ -931,9 +1157,10 @@ BotControlOutput BotBrain::tick(const std::array<PlayerObservation, 8>& obs, con
     Vec3 desired_move_xz = raw_move_xz;
 
     if (using_astar_nav && state_ == BotState::PaintTurf && sense.has_unpainted_target &&
-        sense.unpainted_target_dist < 22.0f * ws && nav.obstacle_penalty(sense.unpainted_ink_target) < 0.25f) {
+        sense.unpainted_target_dist < 22.0f * ws && nav.obstacle_penalty(sense.unpainted_ink_target) < 0.25f &&
+        (!nav.has_kcl_navgrid() || nav.is_kcl_segment_clear(me.pos, sense.unpainted_ink_target))) {
         const Vec3 to_unpainted = (sense.unpainted_ink_target - me.pos).normalized_xz(desired_move_xz);
-        desired_move_xz = (desired_move_xz * 0.35f + to_unpainted * 0.65f).normalized_xz(desired_move_xz);
+        desired_move_xz = (desired_move_xz * 0.55f + to_unpainted * 0.45f).normalized_xz(desired_move_xz);
     }
 
     // Wall-climb opportunity check (and Tower / Rainmaker pedestal side-wall boarding onto high MapObj decks)
@@ -986,10 +1213,12 @@ BotControlOutput BotBrain::tick(const std::array<PlayerObservation, 8>& obs, con
             if (s == slot_) continue;
             const auto& ally = obs[static_cast<size_t>(s)];
             if (!ally.valid || ally.team != team_ || !ally.alive) continue;
+            const float cur_sep =
+                riding_tower_area ? (2.8f * ws) : ((s == directive.follow_ally_slot) ? (4.0f * ws) : sep_radius);
             const float d = me.pos.dist_xz(ally.pos);
-            if (d > 0.01f && d < sep_radius) {
+            if (d > 0.01f && d < cur_sep) {
                 const Vec3 away = (me.pos - ally.pos).normalized_xz();
-                const float w_rep = std::clamp((sep_radius - d) / sep_radius, 0.0f, 1.0f) * 0.85f;
+                const float w_rep = std::clamp((cur_sep - d) / cur_sep, 0.0f, 1.0f) * 0.85f;
                 desired_move_xz = (desired_move_xz + away * w_rep).normalized_xz();
             }
         }
@@ -1018,17 +1247,66 @@ BotControlOutput BotBrain::tick(const std::array<PlayerObservation, 8>& obs, con
     if (state_ == BotState::UseSpecial) {
         out.special = true;
         special_cooldown_frames_ = 180;
+        if (wp_.special == SpecialWeaponKind::BombRush) {
+            sub_cooldown_frames_ = 0;
+        }
     }
+
+    auto sub_cooldown_for_kit = [&]() -> int {
+        if (me.special_active && wp_.special == SpecialWeaponKind::BombRush) return 14;
+        switch (wp_.sub) {
+        case SubWeaponKind::BurstBomb: return 38;
+        case SubWeaponKind::TimerTrap: return 480;
+        case SubWeaponKind::Beakon: return 540;
+        case SubWeaponKind::Sprinkler: return 420;
+        default: return 140;
+        }
+    };
 
     if (!out.special && should_use_sub(me, target, sense, directive, nav, profile)) {
         out.sub = true;
         out.shoot = false;
-        sub_cooldown_frames_ = 150;
+        sub_cooldown_frames_ = sub_cooldown_for_kit();
+        if (wp_.sub == SubWeaponKind::Seeker && !me.special_active) {
+            swim_commit_frames_ = std::max(swim_commit_frames_, 28);
+        }
+        if (wp_.sub == SubWeaponKind::BurstBomb && state_ == BotState::RetreatHeal) {
+            const Vec3 horiz = out.aim_dir.normalized_xz({0.0f, 0.0f, -1.0f});
+            out.aim_pitch = -0.55f;
+            out.aim_dir = Vec3{horiz.x * std::cos(out.aim_pitch), std::sin(out.aim_pitch),
+                               horiz.z * std::cos(out.aim_pitch)}
+                              .normalized();
+        } else if (wp_.sub == SubWeaponKind::SplatBomb && target) {
+            const Vec3 horiz = out.aim_dir.normalized_xz({0.0f, 0.0f, -1.0f});
+            out.aim_pitch = (sense.threat_dist < 11.0f * ws) ? -0.18f : 0.24f;
+            out.aim_dir = Vec3{horiz.x * std::cos(out.aim_pitch), std::sin(out.aim_pitch),
+                               horiz.z * std::cos(out.aim_pitch)}
+                              .normalized();
+        } else if ((wp_.sub == SubWeaponKind::SuctionBomb || wp_.sub == SubWeaponKind::BurstBomb) &&
+                   (target || directive.paint_zone_interior || directive.ride_or_escort_objective)) {
+            const float d_throw = target ? sense.threat_dist : me.pos.dist_xz(directive.objective_pos);
+            if (d_throw >= 10.0f * ws) {
+                const Vec3 horiz = out.aim_dir.normalized_xz({0.0f, 0.0f, -1.0f});
+                out.aim_pitch = 0.20f;
+                out.aim_dir = Vec3{horiz.x * std::cos(out.aim_pitch), std::sin(out.aim_pitch),
+                                   horiz.z * std::cos(out.aim_pitch)}
+                                  .normalized();
+            }
+        }
     }
 
     // Committed squid swimming strictly gated on ACTUAL friendly ink underfoot (never flop on dry ground!)
     const bool foot_friendly = (eff_foot == InkSample::Friendly);
     const bool foot_and_ahead_friendly = foot_friendly && (sense.ahead_short == InkSample::Friendly);
+    const bool brush_sprinting =
+        (wp_.wclass == WeaponClass::Brush &&
+         (state_ == BotState::FlankEnemy || state_ == BotState::AdvanceObjective ||
+          (state_ == BotState::RetreatHeal && !foot_friendly)) &&
+         (eff_foot != InkSample::Friendly || sense.ahead_short != InkSample::Friendly) && me.ink_norm >= 0.20f &&
+         !out.sub && !out.special);
+    const bool roller_safe_rolling =
+        (wp_.wclass == WeaponClass::Roller && state_ == BotState::PaintTurf && !is_in_splat_zone_box(me.pos, directive, ws, 2.5f) &&
+         !directive.paint_zone_interior && sense.nearby_enemies_count == 0 && out.shoot);
     const bool in_paint_turf_relocate =
         (state_ == BotState::PaintTurf && foot_friendly && !out.shoot && !directive.paint_zone_interior);
     const bool charge_releasing =
@@ -1069,7 +1347,44 @@ BotControlOutput BotBrain::tick(const std::array<PlayerObservation, 8>& obs, con
         const bool burst_pause_peek = (state_ == BotState::EngageEnemy && !out.shoot && !roller_rush_close &&
                                        profile.cover_strafe_skill >= 0.75f && foot_friendly);
 
-        out.squid = !sense.standing_on_grate && foot_friendly && (committed_swim || cadence_swim || burst_pause_peek);
+        out.squid = !sense.standing_on_grate && foot_friendly && !brush_sprinting && !roller_safe_rolling &&
+                    (committed_swim || cadence_swim || burst_pause_peek);
+    }
+
+    // Active Splatoon 1 Special Overrides while me.special_active is true
+    if (me.special_active) {
+        if (wp_.special == SpecialWeaponKind::Kraken) {
+            out.shoot = false;
+            out.squid = false;
+            out.sub = false;
+            if (target) {
+                out.move_dir = (target->pos - me.pos).normalized_xz(out.move_dir);
+                if (sense.threat_dist < 5.8f * ws && jump_cooldown_frames_ == 0) {
+                    out.jump = true;
+                    jump_cooldown_frames_ = 16;
+                }
+            }
+        } else if (wp_.special == SpecialWeaponKind::KillerWail) {
+            const Vec3 wail_pt =
+                target ? (target->pos + Vec3{0.0f, 0.75f * ws, 0.0f})
+                       : ((sense.last_known_enemy_slot >= 0) ? (sense.last_known_enemy_pos + Vec3{0.0f, 0.75f * ws, 0.0f})
+                                                             : directive.objective_pos);
+            out.aim_dir = (wail_pt - me.pos).normalized(out.aim_dir);
+            out.aim_pitch = std::asin(std::clamp(out.aim_dir.y, -0.88f, 0.88f));
+            out.shoot = true;
+            out.squid = false;
+        } else if (wp_.special == SpecialWeaponKind::Inkzooka) {
+            const bool zooka_fire =
+                ((target && sense.has_direct_los) || directive.pop_rainmaker_barrier) &&
+                ((fire_phase_frames_ % 26) < 12);
+            if (zooka_fire) {
+                out.shoot = true;
+                out.squid = false;
+            }
+        } else if (wp_.special == SpecialWeaponKind::BombRush && out.sub) {
+            out.shoot = false;
+            out.squid = false;
+        }
     }
 
     if (out.squid) {
@@ -1112,31 +1427,49 @@ BotControlOutput BotBrain::tick(const std::array<PlayerObservation, 8>& obs, con
         jump_cooldown_frames_ = 22;
     }
 
-    if (state_ == BotState::EngageEnemy && profile.cover_strafe_skill >= 0.55f && jump_cooldown_frames_ == 0 &&
-        sense.threat_dist < 14.0f * ws && (next_rng() % 55u) == 0u) {
+    if (wp_.wclass == WeaponClass::Roller && state_ == BotState::EngageEnemy && target && !out.squid && out.shoot &&
+        jump_cooldown_frames_ == 0 && sense.threat_dist >= 4.5f * ws &&
+        sense.threat_dist <= wp_.preferred_max_dist * ws * 1.15f) {
+        // Splatoon 1 Roller jump-flick against mid-close threats
+        out.jump = true;
+        jump_cooldown_frames_ = 30;
+    } else if (state_ == BotState::EngageEnemy && profile.cover_strafe_skill >= 0.55f && jump_cooldown_frames_ == 0 &&
+               sense.threat_dist < 14.0f * ws && (next_rng() % 55u) == 0u) {
         out.jump = true;
         jump_cooldown_frames_ = 36;
     }
 
     // Blend trained human MLP action policy while enforcing safety, LOS & weapon-charge guardrails
-    if (cur_learned_ && cur_imit_w_ > 0.01f && !directive.is_rainmaker_carrier && !wants_wall_climb &&
-        !wants_obj_climb && state_ != BotState::RefillInk && state_ != BotState::RetreatHeal &&
-        state_ != BotState::AmbushHide) {
+    if (cur_learned_ && cur_imit_w_ > 0.01f && !me.special_active && !directive.is_rainmaker_carrier &&
+        !wants_wall_climb && !wants_obj_climb && !brush_sprinting && !roller_safe_rolling &&
+        state_ != BotState::RefillInk && state_ != BotState::RetreatHeal && state_ != BotState::AmbushHide) {
         float feats[kImitFeatureDim]{};
         extract_imitation_features(me, sense, directive, nav, cur_match_progress_, feats);
         const ImitationPrediction pred = evaluate_mlp(*cur_learned_, feats);
         if (pred.valid) {
-            const bool can_shoot_this_target = sense.has_direct_los ||
-                                               (wp_.can_arc_over_cover && sense.target_behind_low_cover) ||
-                                               (wp_.splash_radius > 2.0f && sense.target_near_corner);
+            const bool can_shoot_this_target =
+                sense.has_direct_los || (wp_.can_arc_over_cover && sense.target_behind_low_cover) ||
+                (wp_.splash_radius > 2.0f && (sense.target_near_corner || sense.target_behind_low_cover));
             const bool charge_busy = weapon_needs_charge(wp_) && (state_ == BotState::EngageEnemy || charge_releasing);
 
+            bool overpaint_suppressed = false;
             if (!out.sub && !out.special && !charge_busy && me.ink_norm >= 0.08f &&
                 (state_ == BotState::PaintTurf || state_ == BotState::AdvanceObjective ||
                  state_ == BotState::FlankEnemy)) {
-                if (foot_friendly && pred.shoot_prob < (0.35f - 0.10f * cur_imit_w_) &&
-                    cur_learned_->learned_paint_on_friendly_rate < 0.25f) {
+                const float pof = std::clamp(cur_learned_->learned_paint_on_friendly_rate, 0.02f, 0.50f);
+                const float pof_norm = std::clamp((pof - 0.02f) / 0.48f, 0.0f, 1.0f);
+                // Smooth threshold across full [0.02, 0.50] range: 0.88 at 0.02 down to 0.35 at 0.50
+                const float friendly_suppress_thresh = 0.88f - 0.53f * pof_norm;
+                const bool fully_friendly_ahead = foot_friendly && (sense.ahead_short == InkSample::Friendly);
+                if (fully_friendly_ahead && pred.shoot_prob < friendly_suppress_thresh) {
                     out.shoot = false;
+                    overpaint_suppressed = true;
+                    if (!sense.standing_on_grate && !charge_releasing) {
+                        out.squid = true;
+                    }
+                } else if (foot_friendly && pred.shoot_prob < (friendly_suppress_thresh * 0.45f)) {
+                    out.shoot = false;
+                    overpaint_suppressed = true;
                 } else if (!foot_friendly && pred.shoot_prob > (0.68f - 0.12f * cur_imit_w_) &&
                            (state_ != BotState::EngageEnemy || can_shoot_this_target)) {
                     out.shoot = true;
@@ -1148,7 +1481,8 @@ BotControlOutput BotBrain::tick(const std::array<PlayerObservation, 8>& obs, con
                 if (pred.squid_prob > (0.66f - 0.16f * cur_imit_w_)) {
                     out.squid = true;
                     out.shoot = false;
-                } else if (pred.squid_prob < (0.22f - 0.06f * cur_imit_w_) && !in_paint_turf_relocate) {
+                } else if (pred.squid_prob < (0.22f - 0.06f * cur_imit_w_) && !in_paint_turf_relocate &&
+                           !overpaint_suppressed) {
                     out.squid = false;
                 }
             }
@@ -1163,7 +1497,7 @@ BotControlOutput BotBrain::tick(const std::array<PlayerObservation, 8>& obs, con
                 (target || eff_foot != InkSample::Friendly) && pred.sub_prob > (0.82f - 0.12f * cur_imit_w_)) {
                 out.sub = true;
                 out.shoot = false;
-                sub_cooldown_frames_ = 150;
+                sub_cooldown_frames_ = sub_cooldown_for_kit();
             }
         }
     }

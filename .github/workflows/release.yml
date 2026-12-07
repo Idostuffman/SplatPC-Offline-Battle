@@ -7,8 +7,17 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      bump:
+        description: 'Automatic SemVer bump if tag is empty'
+        required: false
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+        default: patch
       tag:
-        description: 'Release tag to create & publish (e.g. v1.0.0). Leave empty for a build-only run.'
+        description: 'Optional explicit release tag override (e.g. v1.2.0)'
         required: false
         type: string
         default: ''
@@ -54,6 +63,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist/stage/mods, dist/stage/tools | Out-Null
           Copy-Item build/Release/offline_battle.dll dist/offline_battle.dll
           Copy-Item build/Release/offline_battle.dll dist/stage/mods/offline_battle.dll
+          Copy-Item data/offline_battle_learned.bin dist/stage/mods/offline_battle_learned.bin
           Copy-Item build/Release/offline_battle_ai_tool.exe dist/stage/tools/offline_battle_ai_tool.exe
           Copy-Item README.md dist/stage/README.md
           Compress-Archive -Path dist/stage/* -DestinationPath dist/SplatPC-Offline-Battle-windows-x64.zip -Force
@@ -88,6 +98,7 @@ jobs:
           mkdir -p dist/stage/mods dist/stage/tools
           cp build/offline_battle.so dist/offline_battle.so
           cp build/offline_battle.so dist/stage/mods/offline_battle.so
+          cp data/offline_battle_learned.bin dist/stage/mods/offline_battle_learned.bin
           cp build/offline_battle_ai_tool dist/stage/tools/offline_battle_ai_tool
           chmod +x dist/stage/tools/offline_battle_ai_tool
           cp README.md dist/stage/README.md
@@ -106,18 +117,117 @@ jobs:
     name: Publish GitHub Release
     runs-on: ubuntu-24.04
     needs: [build-windows, build-linux]
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     permissions:
       contents: write
 
     steps:
+      - name: Checkout repository with full tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine & push SemVer release tag
+        id: version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_BUMP: ${{ inputs.bump }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ -n "$INPUT_TAG" ]]; then
+            if [[ ! "$INPUT_TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+              echo "Error: Invalid tag '$INPUT_TAG'." >&2
+              exit 1
+            fi
+            if ! git rev-parse "$INPUT_TAG" >/dev/null 2>&1; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git tag -a "$INPUT_TAG" -m "Release $INPUT_TAG"
+              git push origin "$INPUT_TAG"
+            fi
+            echo "tag=${INPUT_TAG}" >> "$GITHUB_OUTPUT"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          COMMIT_MSG="$(git log -1 --pretty=%B)"
+          COMMIT_SUBJ="$(git log -1 --pretty=%s)"
+
+          if [[ "$COMMIT_MSG" == *"[skip release]"* ]]; then
+            echo "Skipping release ([skip release] found in commit message)."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if git tag --points-at HEAD | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+'; then
+            EXISTING_TAG="$(git tag --points-at HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n 1)"
+            echo "HEAD already tagged as ${EXISTING_TAG}."
+            echo "tag=${EXISTING_TAG}" >> "$GITHUB_OUTPUT"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          LATEST_TAG="$(git tag --list 'v*.*.*' --sort=-v:refname | head -n 1 || true)"
+          if [[ -z "$LATEST_TAG" ]]; then
+            LATEST_TAG="v1.0.0"
+          fi
+
+          CLEAN_VER="${LATEST_TAG#v}"
+          IFS='.' read -r MAJOR MINOR PATCH <<< "${CLEAN_VER%%-*}"
+          MAJOR="${MAJOR:-1}"
+          MINOR="${MINOR:-0}"
+          PATCH="${PATCH:-0}"
+
+          BUMP="${INPUT_BUMP:-patch}"
+          if [[ "$COMMIT_MSG" == *"[major]"* ]] || [[ "$COMMIT_MSG" == *"BREAKING CHANGE"* ]]; then
+            BUMP="major"
+          elif [[ "$COMMIT_MSG" == *"[minor]"* ]] || [[ "$COMMIT_SUBJ" =~ ^feat(\(.+\))?: ]]; then
+            BUMP="minor"
+          fi
+
+          case "$BUMP" in
+            major)
+              MAJOR=$((MAJOR + 1))
+              MINOR=0
+              PATCH=0
+              ;;
+            minor)
+              MINOR=$((MINOR + 1))
+              PATCH=0
+              ;;
+            *)
+              PATCH=$((PATCH + 1))
+              ;;
+          esac
+
+          NEXT_TAG="v${MAJOR}.${MINOR}.${PATCH}"
+          echo "Auto-bumping ${LATEST_TAG} -> ${NEXT_TAG} (bump=${BUMP})"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$NEXT_TAG" -m "Release $NEXT_TAG"
+          git push origin "$NEXT_TAG"
+
+          echo "tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
       - name: Download build artifacts
+        if: steps.version.outputs.skip != 'true'
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
 
       - name: Generate checksums
+        if: steps.version.outputs.skip != 'true'
         run: |
           cd release-assets
           sha256sum \
@@ -129,9 +239,10 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Create or update GitHub Release
+        if: steps.version.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
           IS_PRERELEASE: ${{ inputs.prerelease }}
           TARGET_SHA: ${{ github.sha }}
           REPO: ${{ github.repository }}
@@ -153,14 +264,14 @@ jobs:
 
           | Platform | Download | Contents |
           |---|---|---|
-          | Windows (x64) | `SplatPC-Offline-Battle-windows-x64.zip` | `mods/offline_battle.dll`, `tools/offline_battle_ai_tool.exe`, `README.md` |
-          | Linux (x64) | `SplatPC-Offline-Battle-linux-x64.tar.gz` | `mods/offline_battle.so`, `tools/offline_battle_ai_tool`, `README.md` |
-          | Standalone binaries | `offline_battle.dll` / `offline_battle.so` | Direct mod plugin binary |
+          | Windows (x64) | `SplatPC-Offline-Battle-windows-x64.zip` | `mods/offline_battle.dll`, `mods/offline_battle_learned.bin`, `tools/offline_battle_ai_tool.exe`, `README.md` |
+          | Linux (x64) | `SplatPC-Offline-Battle-linux-x64.tar.gz` | `mods/offline_battle.so`, `mods/offline_battle_learned.bin`, `tools/offline_battle_ai_tool`, `README.md` |
+          | Standalone binaries | `offline_battle.dll` / `offline_battle.so` | Direct mod plugin (with official trained AI embedded inside!) |
           | Checksums | `SHA256SUMS.txt` | SHA-256 verification hashes |
 
           ### Quick Install
-          1. Copy `offline_battle.dll` (Windows) or `offline_battle.so` (Linux) into the `mods/` folder next to `Splatoon.exe` / `Splatoon` (or set `RBREW_MODS_DIR`).
-          2. Launch SplatPC and enter **Deca Tower Lobby** (or press **ESC → Mods → Offline Battle**).
+          1. Copy `offline_battle.dll` (Windows) or `offline_battle.so` (Linux) into the `mods/` folder next to `Splatoon.exe` / `Splatoon` (or set `RBREW_MODS_DIR`). The official 900-match trained AI is already built into the plugin so everyone gets the exact same AI automatically.
+          2. Launch SplatPC and enter **Deca Tower Lobby** (or press **ESC → Mods → Offline Battle**). Press **D-pad Up ("C'mon! / To Me!")** in-game to rally two teammates to your position!
           EOF
 
           ASSETS=(

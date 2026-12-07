@@ -21,6 +21,10 @@ struct TeamDirective {
     Vec3 choke_pos{};
     int assist_ally_slot = -1;
     int focus_enemy_slot = -1;
+    int follow_ally_slot = -1;
+    Vec3 hunt_target_pos{};
+    bool has_hunt_target = false;
+    bool rally_to_ally = false;
     bool push_aggressively = false;
     bool protect_zone = false;
     bool ride_or_escort_objective = false;
@@ -52,7 +56,8 @@ public:
     void update(int team, BattleRule rule, Difficulty difficulty, float match_progress,
                 const std::array<PlayerObservation, 8>& obs, const StageNavigator& nav, uint32_t frame_num,
                 const RankedObjectiveState* ranked_obj = nullptr, const PerceptionEngine* perception = nullptr,
-                const LearnedPlaystyleModel* learned = nullptr, float imitation_strength = 0.0f);
+                const LearnedPlaystyleModel* learned = nullptr, float imitation_strength = 0.0f,
+                bool human_in_slot0 = false, bool human_rally_active = false);
 
     const TeamDirective& directive_for(int slot) const { return directives_[static_cast<size_t>(slot)]; }
     const std::vector<float>& node_crowd_penalties() const { return crowd_penalties_; }

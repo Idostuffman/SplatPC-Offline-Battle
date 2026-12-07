@@ -750,6 +750,34 @@ bool is_long_range_anchor(const WeaponProfile& wp) {
     return wp.wclass == WeaponClass::Charger || wp.wclass == WeaponClass::Splatling || wp.effective_range >= 21.0f;
 }
 
+float weapon_paint_rating(const WeaponProfile& wp) {
+    switch (wp.wclass) {
+    case WeaponClass::Roller:
+        return (wp.weapon_set_id == 2000) ? 0.85f : 0.95f;
+    case WeaponClass::Brush:
+        return (wp.weapon_set_id == 2031) ? 0.96f : 0.88f;
+    case WeaponClass::Shooter:
+        if (wp.weapon_set_id == 1010) return 0.94f;
+        if (wp.weapon_set_id == 1020 || wp.weapon_set_id == 1060) return 0.90f;
+        if (wp.weapon_set_id == 1050 || wp.weapon_set_id == 1080) return 0.45f;
+        return 0.72f;
+    case WeaponClass::Slosher:
+        return (wp.weapon_set_id == 3010) ? 0.86f : 0.68f;
+    case WeaponClass::Splatling:
+        return (wp.weapon_set_id == 5011) ? 0.82f : 0.74f;
+    case WeaponClass::Blaster:
+        return 0.22f;
+    case WeaponClass::Charger:
+        return (wp.weapon_set_id == 4000) ? 0.30f : 0.15f;
+    }
+    return 0.60f;
+}
+
+bool is_fast_objective_runner(const WeaponProfile& wp) {
+    return wp.wclass == WeaponClass::Brush || wp.weapon_set_id == 2000 || wp.weapon_set_id == 1010 ||
+           wp.weapon_set_id == 1020 || wp.weapon_set_id == 1060;
+}
+
 size_t bot_name_pool_size() {
     return kBotNames.size();
 }

@@ -66,6 +66,12 @@ float sub_weapon_ink_cost(SubWeaponKind sub);
 /** True for backline anchor weapons (Chargers, Heavy Splatlings, Jet Squelcher). */
 bool is_long_range_anchor(const WeaponProfile& wp);
 
+/** Returns Splatoon 1 turf-coverage rating in [0..1] for role assignment and painting gating. */
+float weapon_paint_rating(const WeaponProfile& wp);
+
+/** True for high-mobility objective runners (Brushes, Carbon Roller, Jr., Splash, N-ZAP). */
+bool is_fast_objective_runner(const WeaponProfile& wp);
+
 /** Returns the number of curated pop-culture/Nintendo/Sony/music bot names in the pool. */
 size_t bot_name_pool_size();
 

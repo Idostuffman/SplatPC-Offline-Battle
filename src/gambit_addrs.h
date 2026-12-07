@@ -226,6 +226,7 @@ constexpr uint32_t kInkActionDisplayInkOff = 0x20u; // f32 (0.0..1.0) display in
 // ---- SeqMgrVSGame ----
 constexpr uint32_t kSeqVSWaitCloneCalc = 0x0275025Cu;
 constexpr uint32_t kSeqVSExchangeClock = 0x02750330u;
+constexpr uint32_t kSeqVSStartDemoCalc = 0x02750C0Cu; // SeqMgrVSGame intro countdown calc
 constexpr uint32_t kSeqVSInGameCalc = 0x02754578u;  // SeqMgrVSGame State 4 calc (InGame)
 constexpr uint32_t kSeqVSLastMinCalc = 0x02754624u; // SeqMgrVSGame State 5 calc (Last1Min)
 constexpr uint32_t kSeqVSWaitFinish = 0x027546DCu;
@@ -233,6 +234,7 @@ constexpr uint32_t kSeqVSResultCalc = 0x0275522Cu; // SeqMgrVSGame::stateCalcRes
 constexpr uint32_t kSeqVSExitRouter = 0x02755CD0u;
 constexpr uint32_t kSeqVSStateFramesOff = 0x250u;
 constexpr uint32_t kSeqVSGameFrameOff = 0x280u;      // u32 elapsed frames in match
+constexpr uint32_t kSeqVSIntroCountdownOff = 0x290u; // u32 offline intro countdown frames
 constexpr uint32_t kSeqVSGameLimitFrameOff = 0x2A4u; // u32 match duration limit frames
 constexpr uint32_t kSeqVSExitTargetOff = 0xB68u;     // switch 5 = "Lobby"
 

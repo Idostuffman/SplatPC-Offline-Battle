@@ -4,6 +4,20 @@ project(SplatPCOfflineBattle CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+set(_builtin_model_bin "${CMAKE_CURRENT_SOURCE_DIR}/data/offline_battle_learned.bin")
+set(_builtin_model_hdr "${CMAKE_CURRENT_BINARY_DIR}/generated/builtin_learned_model.h")
+
+add_custom_command(
+    OUTPUT "${_builtin_model_hdr}"
+    COMMAND ${CMAKE_COMMAND}
+        "-DINPUT_FILE=${_builtin_model_bin}"
+        "-DOUTPUT_FILE=${_builtin_model_hdr}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/scripts/embed_model.cmake"
+    DEPENDS "${_builtin_model_bin}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/embed_model.cmake"
+    COMMENT "Embedding bundled learned AI model into builtin_learned_model.h"
+    VERBATIM
+)
+
 add_library(offline_battle_core STATIC
     src/mod_config.cpp
     src/offline_menu_ui.cpp
@@ -13,18 +27,22 @@ add_library(offline_battle_core STATIC
     src/ai_map_nav.cpp
     src/ai_perception.cpp
     src/ai_imitation.cpp
+    src/ai_selfplay.cpp
     src/ai_director.cpp
     src/ai_bot.cpp
     src/lobby_ui_hooks.cpp
     src/vs_offline_hooks.cpp
+    "${_builtin_model_hdr}"
 )
 
 target_include_directories(offline_battle_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    "${CMAKE_CURRENT_BINARY_DIR}/generated"
 )
 
 if(WIN32)
+    target_link_libraries(offline_battle_core PUBLIC shell32)
     if(MSVC)
         target_compile_options(offline_battle_core PUBLIC /utf-8 /EHsc /W4)
         target_compile_definitions(offline_battle_core PUBLIC _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)

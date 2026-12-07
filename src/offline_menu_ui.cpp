@@ -15,6 +15,11 @@
 #include <filesystem>
 #include <string>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#endif
+
 namespace offline_battle::offline_menu_ui {
 
 namespace {
@@ -845,9 +850,12 @@ int draw_ai_training_screen(const SplatModUi* ui, const SplatModUiEx* ex, ModCon
         std::string out_demo;
         std::string out_json;
         if (imit.export_shareable_pack(true, out_demo, out_json)) {
-            s_train_status_msg = "Saved: " + std::filesystem::path(out_demo).filename().string();
+            if (ui->set_clipboard_text) {
+                ui->set_clipboard_text(ui->user, out_demo.c_str());
+            }
+            s_train_status_msg = "Exported! Path copied: " + std::filesystem::path(out_demo).filename().string();
         } else {
-            s_train_status_msg = "No local demos recorded yet.";
+            s_train_status_msg = "No local demos recorded yet (play 1 match first).";
         }
     }
     ex->same_line_ex(ui->user, 0.0f, 6.0f);
@@ -855,22 +863,50 @@ int draw_ai_training_screen(const SplatModUi* ui, const SplatModUiEx* ex, ModCon
         std::string out_demo;
         std::string out_json;
         if (imit.export_shareable_pack(false, out_demo, out_json)) {
-            s_train_status_msg = "Saved: " + std::filesystem::path(out_demo).filename().string();
+            if (ui->set_clipboard_text) {
+                ui->set_clipboard_text(ui->user, out_demo.c_str());
+            }
+            s_train_status_msg = "Exported! Path copied: " + std::filesystem::path(out_demo).filename().string();
         } else {
             s_train_status_msg = "Not enough samples to export.";
         }
     }
 
     ex->dummy(ui->user, 1.0f, 6.0f);
-    if (splat_secondary_button(ui, ex, "Reset Learned Data", left_w - 4.0f, 36.0f)) {
-        imit.reset_all_data();
-        s_train_status_msg = "Cleared local demos and model.";
+    if (splat_secondary_button(ui, ex, "Open Exports Folder", exp_w, 34.0f)) {
+        const std::string exp_dir = imit.export_dir();
+        if (!exp_dir.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(exp_dir, ec);
+#ifdef _WIN32
+            ShellExecuteA(nullptr, "open", exp_dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            s_train_status_msg = "Opened mods/offline_battle_exports/";
+#else
+            if (ui->set_clipboard_text) {
+                ui->set_clipboard_text(ui->user, exp_dir.c_str());
+            }
+            s_train_status_msg = "Copied folder path: " + exp_dir;
+#endif
+        }
+    }
+    ex->same_line_ex(ui->user, 0.0f, 6.0f);
+    if (splat_secondary_button(ui, ex, "Restore Bundled AI", exp_w, 34.0f)) {
+        if (imit.restore_builtin_model()) {
+            s_train_status_msg = "Restored official bundled AI model!";
+        } else {
+            s_train_status_msg = "Bundled AI model unavailable in this build.";
+        }
     }
 
     if (!s_train_status_msg.empty()) {
         ex->dummy(ui->user, 1.0f, 8.0f);
         ui->text_colored(ui->user, kSplatLime.r, kSplatLime.g, kSplatLime.b, 1.0f, s_train_status_msg.c_str());
     }
+    ex->dummy(ui->user, 1.0f, 6.0f);
+    ui->text_wrapped(ui->user,
+                     "Tip: Matches auto-save for sharing without overwriting the official AI. Click 'Export My "
+                     "Demos' and share the .splatdemo file, or drop friends' .splatdemo files into "
+                     "mods/offline_battle_demos/ and click 'Import & Train All Demos'.");
     ex->end_child(ui->user);
 
     ex->same_line_ex(ui->user, 0.0f, gap);
@@ -888,8 +924,11 @@ int draw_ai_training_screen(const SplatModUi* ui, const SplatModUiEx* ex, ModCon
     ex->dummy(ui->user, 1.0f, 4.0f);
 
     char val[96];
+    stat_row("Active AI Source", imit.using_builtin_model() ? "Bundled Official" : "Custom Local");
+    std::snprintf(val, sizeof(val), "%u", imit.local_recorded_matches());
+    stat_row("Your Recorded Games", val);
     std::snprintf(val, sizeof(val), "%u", snap.matches_recorded);
-    stat_row("Recorded Matches", val);
+    stat_row("Model Matches", val);
     std::snprintf(val, sizeof(val), "%u", snap.total_samples);
     stat_row("Total Samples", val);
     std::snprintf(val, sizeof(val), "%u", imit.loaded_demo_file_count());

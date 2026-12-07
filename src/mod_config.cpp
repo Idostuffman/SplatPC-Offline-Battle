@@ -1,6 +1,7 @@
 #include "mod_config.h"
 
 #include "ai_imitation.h"
+#include "ai_selfplay.h"
 #include "offline_menu_ui.h"
 #include "stage_previews.h"
 
@@ -86,6 +87,7 @@ void ModConfigManager::init(const SplatModHost* host) {
     StagePreviewCache::instance().set_mods_dir(mods_dir_str);
     ai::ImitationManager::instance().set_data_dir(mods_dir_str);
     load_ini();
+    ai::SelfPlayTrainer::instance().init(mods_dir_str);
     if (host && host->add_menu_page && !menu_handle_) {
         menu_handle_ =
             host->add_menu_page("Offline Battle", &offline_menu_ui::draw_page, &offline_menu_ui::status_text, this);
@@ -221,6 +223,16 @@ void ModConfigManager::set_use_learned_ai(bool enabled) {
 void ModConfigManager::set_imitation_strength(int strength) {
     std::lock_guard lock(mutex_);
     config_.imitation_strength = std::clamp(strength, 0, 100);
+}
+
+void ModConfigManager::set_runtime_match_setup(int stage_id, BattleRule rule, uint32_t seed) {
+    std::lock_guard lock(mutex_);
+    config_.stage_id = (stage_id >= 0 && stage_id < 16) ? stage_id : -1;
+    config_.rule = rule;
+    config_.team_format = TeamFormat::Standard4v4;
+    config_.difficulty = Difficulty::Hard;
+    config_.use_learned_ai = true;
+    if (seed != 0u) preview_seed_.store(seed, std::memory_order_relaxed);
 }
 
 uint32_t ModConfigManager::get_preview_seed() const {

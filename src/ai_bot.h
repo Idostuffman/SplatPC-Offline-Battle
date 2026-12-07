@@ -84,6 +84,14 @@ private:
     size_t path_idx_ = 0;
     int cached_goal_node_ = -1;
     uint32_t last_path_frame_ = 0;
+    std::vector<Vec3> world_path_;
+    size_t world_path_idx_ = 0;
+    Vec3 cached_world_goal_{};
+    uint32_t last_world_path_frame_ = 0;
+    float prev_damage_ = 0.0f;
+    int hit_alert_frames_ = 0;
+    bool has_hit_alert_dir_ = false;
+    Vec3 hit_alert_dir_{0.0f, 0.0f, 1.0f};
 
     // Weapon cadence & cooldown timers (frames)
     int fire_phase_frames_ = 0;

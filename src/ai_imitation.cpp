@@ -3,6 +3,7 @@
 #include "ai_director.h"
 #include "ai_map_nav.h"
 #include "ai_perception.h"
+#include "builtin_learned_model.h"
 #include "gambit_addrs.h"
 
 #include <algorithm>
@@ -535,9 +536,19 @@ void ImitationManager::set_data_dir(const std::string& mods_dir) {
     export_dir_ = (base / "offline_battle_exports").string();
     model_ = LearnedPlaystyleModel{};
     loaded_demo_files_ = 0;
+    local_recorded_matches_ = 0;
+    using_builtin_model_ = false;
     load_model_locked();
 
     std::error_code ec;
+    if (std::filesystem::exists(demo_file_path_, ec)) {
+        std::ifstream din(demo_file_path_, std::ios::binary);
+        DemoFileHeader dhdr{};
+        if (din.is_open() && din.read(reinterpret_cast<char*>(&dhdr), sizeof(dhdr)) && dhdr.magic == kDemoMagic &&
+            dhdr.version == kDemoVersion) {
+            local_recorded_matches_ = dhdr.matches_recorded;
+        }
+    }
     if (std::filesystem::exists(data_dir_, ec)) {
         for (const auto& entry : std::filesystem::directory_iterator(data_dir_, ec)) {
             if (entry.is_regular_file(ec) && is_demo_extension(entry.path())) {
@@ -572,6 +583,21 @@ uint32_t ImitationManager::loaded_demo_file_count() const {
     return loaded_demo_files_;
 }
 
+uint32_t ImitationManager::local_recorded_matches() const {
+    std::lock_guard lock(mutex_);
+    return local_recorded_matches_;
+}
+
+bool ImitationManager::using_builtin_model() const {
+    std::lock_guard lock(mutex_);
+    return using_builtin_model_;
+}
+
+std::string ImitationManager::export_dir() const {
+    std::lock_guard lock(mutex_);
+    return export_dir_;
+}
+
 bool ImitationManager::finish_match_and_train(bool auto_train) {
     std::lock_guard lock(mutex_);
     if (match_buffer_.size() < 30u || demo_file_path_.empty()) {
@@ -594,6 +620,10 @@ bool ImitationManager::finish_match_and_train(bool auto_train) {
     if (!write_demo_file(demo_file_path_, local_matches, local_samples)) {
         return false;
     }
+    local_recorded_matches_ = local_matches;
+    if (loaded_demo_files_ == 0u) {
+        loaded_demo_files_ = 1u;
+    }
 
     if (auto_train) {
         uint32_t comb_matches = 0;
@@ -602,6 +632,7 @@ bool ImitationManager::finish_match_and_train(bool auto_train) {
         loaded_demo_files_ = stats.files_loaded;
         if (comb_samples.size() >= 30u) {
             model_ = train_model_from_samples(comb_matches, comb_samples);
+            using_builtin_model_ = false;
             save_model_locked();
         }
     }
@@ -618,6 +649,7 @@ bool ImitationManager::train_from_saved_demos() {
     }
     loaded_demo_files_ = stats.files_loaded;
     model_ = train_model_from_samples(matches, samples);
+    using_builtin_model_ = false;
     return save_model_locked();
 }
 
@@ -665,9 +697,75 @@ void ImitationManager::reset_all_data() {
     match_buffer_.clear();
     model_ = LearnedPlaystyleModel{};
     loaded_demo_files_ = 0;
+    local_recorded_matches_ = 0;
+    using_builtin_model_ = false;
     std::error_code ec;
     if (!demo_file_path_.empty()) std::filesystem::remove(demo_file_path_, ec);
     if (!model_file_path_.empty()) std::filesystem::remove(model_file_path_, ec);
+}
+
+bool ImitationManager::apply_selfplay_model(const LearnedPlaystyleModel& model) {
+    std::lock_guard lock(mutex_);
+    model_ = model;
+    using_builtin_model_ = false;
+    if (model_file_path_.empty()) return false;
+    return save_model_locked();
+}
+
+bool ImitationManager::restore_builtin_model() {
+    std::lock_guard lock(mutex_);
+    LearnedPlaystyleModel builtin{};
+    if (!load_builtin_learned_model(builtin)) {
+        return false;
+    }
+    model_ = builtin;
+    using_builtin_model_ = true;
+    if (!model_file_path_.empty()) {
+        save_model_locked();
+    }
+    return true;
+}
+
+void rebuild_stage_waypoints_from_heatmap(LearnedPlaystyleModel& model, int stage_id, const float* mean_rel_y_grid) {
+    if (stage_id < 0 || stage_id >= 16) return;
+    struct CellCand {
+        int cx;
+        int cz;
+        float score;
+    };
+    std::vector<CellCand> cands;
+    for (int z = 0; z < kImitHeatmapDim; ++z) {
+        for (int x = 0; x < kImitHeatmapDim; ++x) {
+            const int idx = z * kImitHeatmapDim + x;
+            const float sc = model.stage_heatmap[stage_id][idx];
+            if (sc <= 0.05f) continue;
+            const float ru = cell_to_uv(x);
+            if (ru < -0.78f || ru > 0.85f) continue;
+            cands.push_back({x, z, sc});
+        }
+    }
+    std::sort(cands.begin(), cands.end(), [](const CellCand& a, const CellCand& b) { return a.score > b.score; });
+
+    int wp_count = 0;
+    for (const auto& c : cands) {
+        if (wp_count >= kImitMaxStageWaypoints) break;
+        const float ru = cell_to_uv(c.cx);
+        const float rv = cell_to_uv(c.cz);
+        bool too_close = false;
+        for (int k = 0; k < wp_count; ++k) {
+            const float du = ru - model.stage_waypoints[stage_id][k].x;
+            const float dv = rv - model.stage_waypoints[stage_id][k].z;
+            if (std::sqrt(du * du + dv * dv) < 0.24f) {
+                too_close = true;
+                break;
+            }
+        }
+        if (too_close) continue;
+        const int idx = c.cz * kImitHeatmapDim + c.cx;
+        const float ry = mean_rel_y_grid ? mean_rel_y_grid[idx] : 0.0f;
+        model.stage_waypoints[stage_id][wp_count++] = Vec3{ru, ry, rv};
+    }
+    model.stage_waypoint_count[stage_id] = static_cast<uint8_t>(wp_count);
 }
 
 ImitationPrediction ImitationManager::predict(const float features[kImitFeatureDim]) const {
@@ -697,8 +795,30 @@ LearnedPlaystyleModel ImitationManager::snapshot_model() const {
     return model_;
 }
 
+bool load_builtin_learned_model(LearnedPlaystyleModel& out_model) {
+    if (kBuiltinLearnedModelSize != sizeof(LearnedPlaystyleModel)) {
+        return false;
+    }
+    LearnedPlaystyleModel tmp{};
+    std::memcpy(&tmp, kBuiltinLearnedModelBytes, sizeof(LearnedPlaystyleModel));
+    if (tmp.magic != 0x53504C4Du || tmp.version != 1u || tmp.total_samples == 0u) {
+        return false;
+    }
+    out_model = tmp;
+    return true;
+}
+
 bool ImitationManager::load_model_locked() {
-    return read_learned_model_file(model_file_path_, model_);
+    if (read_learned_model_file(model_file_path_, model_)) {
+        using_builtin_model_ = false;
+        return true;
+    }
+    if (load_builtin_learned_model(model_)) {
+        using_builtin_model_ = true;
+        return true;
+    }
+    using_builtin_model_ = false;
+    return false;
 }
 
 bool ImitationManager::save_model_locked() const {
@@ -1037,6 +1157,158 @@ LearnedPlaystyleModel train_model_from_samples(uint32_t matches, const std::vect
         next.train_accuracy = static_cast<float>(correct) / static_cast<float>(eval_cnt);
     }
     return next;
+}
+
+bool merge_learned_models(const std::vector<LearnedPlaystyleModel>& models,
+                          const LearnedPlaystyleModel* base_model,
+                          LearnedPlaystyleModel& out_model,
+                          bool es_batch_scale) {
+    if (models.empty()) return false;
+    for (const auto& m : models) {
+        if (m.magic != 0x53504C4Du || m.version != 1u) {
+            return false;
+        }
+    }
+
+    const bool valid_base =
+        (base_model != nullptr && base_model->magic == 0x53504C4Du && base_model->version == 1u);
+
+    LearnedPlaystyleModel merged{};
+    merged.magic = 0x53504C4Du;
+    merged.version = 1u;
+
+    const float inv_n = 1.0f / static_cast<float>(models.size());
+    uint64_t total_matches = valid_base ? static_cast<uint64_t>(base_model->matches_recorded) : 0ULL;
+    uint64_t total_samples = valid_base ? static_cast<uint64_t>(base_model->total_samples) : 0ULL;
+
+    double sum_loss = 0.0;
+    double sum_acc = 0.0;
+    double sum_swim = 0.0;
+    double sum_paint_friendly = 0.0;
+    double sum_refill = 0.0;
+    double sum_retreat = 0.0;
+    double sum_flank = 0.0;
+    double sum_pitch = 0.0;
+    double sum_agg = 0.0;
+    double sum_jump = 0.0;
+
+    merged.stages_covered_mask = valid_base ? base_model->stages_covered_mask : 0u;
+    for (const auto& m : models) {
+        if (valid_base) {
+            if (m.matches_recorded > base_model->matches_recorded) {
+                total_matches += static_cast<uint64_t>(m.matches_recorded - base_model->matches_recorded);
+            }
+            if (m.total_samples > base_model->total_samples) {
+                total_samples += static_cast<uint64_t>(m.total_samples - base_model->total_samples);
+            }
+        } else {
+            total_matches += static_cast<uint64_t>(m.matches_recorded);
+            total_samples += static_cast<uint64_t>(m.total_samples);
+        }
+        merged.stages_covered_mask |= m.stages_covered_mask;
+        sum_loss += static_cast<double>(m.train_loss);
+        sum_acc += static_cast<double>(m.train_accuracy);
+        sum_swim += static_cast<double>(m.learned_swim_rate);
+        sum_paint_friendly += static_cast<double>(m.learned_paint_on_friendly_rate);
+        sum_refill += static_cast<double>(m.learned_refill_ink_thresh);
+        sum_retreat += static_cast<double>(m.learned_retreat_damage_thresh);
+        sum_flank += static_cast<double>(m.learned_flank_width);
+        sum_pitch += static_cast<double>(m.learned_paint_pitch);
+        sum_agg += static_cast<double>(m.learned_aggression);
+        sum_jump += static_cast<double>(m.learned_jump_combat_rate);
+
+        for (int i = 0; i < kImitHiddenDim; ++i) {
+            merged.b1[i] += m.b1[i] * inv_n;
+            for (int j = 0; j < kImitFeatureDim; ++j) {
+                merged.w1[i][j] += m.w1[i][j] * inv_n;
+            }
+        }
+        for (int a = 0; a < kImitActionDim; ++a) {
+            merged.b2[a] += m.b2[a] * inv_n;
+            for (int i = 0; i < kImitHiddenDim; ++i) {
+                merged.w2[a][i] += m.w2[a][i] * inv_n;
+            }
+        }
+    }
+
+    merged.matches_recorded = static_cast<uint32_t>(std::min<uint64_t>(total_matches, 0xFFFFFFFFULL));
+    merged.total_samples = static_cast<uint32_t>(std::min<uint64_t>(total_samples, 0xFFFFFFFFULL));
+    merged.train_loss = static_cast<float>(sum_loss * static_cast<double>(inv_n));
+    merged.train_accuracy = std::clamp(static_cast<float>(sum_acc * static_cast<double>(inv_n)), 0.0f, 1.0f);
+
+    const bool apply_es_scale = es_batch_scale && valid_base && models.size() > 1u;
+    const float es_scale = apply_es_scale ? std::sqrt(static_cast<float>(models.size())) : 1.0f;
+    auto scale_from_base = [&](float mean_val, float base_val) -> float {
+        return apply_es_scale ? (base_val + es_scale * (mean_val - base_val)) : mean_val;
+    };
+
+    if (apply_es_scale) {
+        for (int i = 0; i < kImitHiddenDim; ++i) {
+            merged.b1[i] = std::clamp(scale_from_base(merged.b1[i], base_model->b1[i]), -4.0f, 4.0f);
+            for (int j = 0; j < kImitFeatureDim; ++j) {
+                merged.w1[i][j] = std::clamp(scale_from_base(merged.w1[i][j], base_model->w1[i][j]), -4.0f, 4.0f);
+            }
+        }
+        for (int a = 0; a < kImitActionDim; ++a) {
+            merged.b2[a] = std::clamp(scale_from_base(merged.b2[a], base_model->b2[a]), -4.0f, 4.0f);
+            for (int i = 0; i < kImitHiddenDim; ++i) {
+                merged.w2[a][i] = std::clamp(scale_from_base(merged.w2[a][i], base_model->w2[a][i]), -4.0f, 4.0f);
+            }
+        }
+    }
+
+    merged.learned_swim_rate = std::clamp(
+        scale_from_base(static_cast<float>(sum_swim * inv_n), valid_base ? base_model->learned_swim_rate : 0.65f),
+        0.15f, 0.98f);
+    merged.learned_paint_on_friendly_rate =
+        std::clamp(scale_from_base(static_cast<float>(sum_paint_friendly * inv_n),
+                                   valid_base ? base_model->learned_paint_on_friendly_rate : 0.12f),
+                   0.02f, 0.65f);
+    merged.learned_refill_ink_thresh =
+        std::clamp(scale_from_base(static_cast<float>(sum_refill * inv_n),
+                                   valid_base ? base_model->learned_refill_ink_thresh : 0.24f),
+                   0.10f, 0.45f);
+    merged.learned_retreat_damage_thresh =
+        std::clamp(scale_from_base(static_cast<float>(sum_retreat * inv_n),
+                                   valid_base ? base_model->learned_retreat_damage_thresh : 52.0f),
+                   25.0f, 85.0f);
+    merged.learned_flank_width = std::clamp(
+        scale_from_base(static_cast<float>(sum_flank * inv_n), valid_base ? base_model->learned_flank_width : 0.55f),
+        0.15f, 1.0f);
+    merged.learned_paint_pitch = std::clamp(
+        scale_from_base(static_cast<float>(sum_pitch * inv_n), valid_base ? base_model->learned_paint_pitch : -0.24f),
+        -0.55f, -0.05f);
+    merged.learned_aggression = std::clamp(
+        scale_from_base(static_cast<float>(sum_agg * inv_n), valid_base ? base_model->learned_aggression : 1.0f),
+        0.55f, 1.50f);
+    merged.learned_jump_combat_rate = std::clamp(
+        scale_from_base(static_cast<float>(sum_jump * inv_n), valid_base ? base_model->learned_jump_combat_rate : 0.08f),
+        0.0f, 0.45f);
+
+    for (int s = 0; s < 16; ++s) {
+        const uint32_t bit = 1u << static_cast<uint32_t>(s);
+        if ((merged.stages_covered_mask & bit) == 0u) continue;
+        int cov_cnt = 0;
+        for (const auto& m : models) {
+            if ((m.stages_covered_mask & bit) == 0u) continue;
+            ++cov_cnt;
+            for (int k = 0; k < kImitHeatmapDim * kImitHeatmapDim; ++k) {
+                merged.stage_heatmap[s][k] += m.stage_heatmap[s][k];
+            }
+        }
+        if (cov_cnt > 0) {
+            const float inv_cov = 1.0f / static_cast<float>(cov_cnt);
+            for (int k = 0; k < kImitHeatmapDim * kImitHeatmapDim; ++k) {
+                merged.stage_heatmap[s][k] = std::clamp(merged.stage_heatmap[s][k] * inv_cov, 0.0f, 1.0f);
+            }
+        } else if (valid_base && (base_model->stages_covered_mask & bit) != 0u) {
+            std::memcpy(merged.stage_heatmap[s], base_model->stage_heatmap[s], sizeof(merged.stage_heatmap[s]));
+        }
+        rebuild_stage_waypoints_from_heatmap(merged, s, nullptr);
+    }
+
+    out_model = merged;
+    return true;
 }
 
 } // namespace offline_battle::ai

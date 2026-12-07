@@ -4,3 +4,10 @@ dist/
 *.suo
 .vs/
 offline_battle.ini
+offline_battle_selfplay.csv
+offline_battle_curriculum_state.json
+offline_battle_demos/
+offline_battle_exports/
+*.bin.bak
+*.json.bak
+*.log

@@ -87,6 +87,12 @@ public:
 
     const std::array<PlayerObservation, 8>& observations() const { return observations_; }
     const PlayerObservation& player(int slot) const { return observations_[static_cast<size_t>(slot)]; }
+    InkSample live_floor_ink(int bot_slot) const {
+        if (bot_slot < 0 || bot_slot >= 8 || !live_floor_ink_valid_[static_cast<size_t>(bot_slot)]) {
+            return InkSample::Neutral;
+        }
+        return ink_rings_[static_cast<size_t>(bot_slot)][0];
+    }
 
     /** Returns fraction [0..1] of ink-grid cells near `pos` belonging to `my_team`. */
     float friendly_ink_fraction_near(const Vec3& pos, const StageNavigator& nav, int my_team,

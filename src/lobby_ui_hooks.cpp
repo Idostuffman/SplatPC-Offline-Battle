@@ -1,5 +1,6 @@
 #include "lobby_ui_hooks.h"
 
+#include "ai_selfplay.h"
 #include "ai_weapons.h"
 #include "gambit_addrs.h"
 #include "guest_mem.h"
@@ -30,6 +31,14 @@ uint32_t s_offline_card_slot = 99u;
 uint32_t s_offline_mode_id = 99u;
 uint32_t s_logged_card_mask = 0u;
 bool s_logged_sidebar_stamp = false;
+int s_last_sp_scene = -999;
+int s_last_sp_scene_id = -999;
+uint32_t s_sp_idle_frames = 0u;
+bool s_sp_lobby_requested = false;
+bool s_sp_has_staged_setup = false;
+int s_sp_staged_stage = 0;
+BattleRule s_sp_staged_rule = BattleRule::TurfWar;
+uint32_t s_sp_staged_seed = 0x51A7BEEFu;
 
 void reset_lobby_caches() {
     s_last_lobby_ptr = 0;
@@ -42,6 +51,17 @@ void reset_lobby_caches() {
     s_offline_mode_id = 99u;
     s_logged_card_mask = 0u;
     s_logged_sidebar_stamp = false;
+    s_last_sp_scene = -999;
+    s_last_sp_scene_id = -999;
+    s_sp_idle_frames = 0u;
+    s_sp_lobby_requested = false;
+}
+
+void force_offline_enl_local(uint8_t* mem) {
+    const uint32_t enl = guest::read32(mem, addr::kEnlMgrPtr, 0u);
+    if (guest::mem_ok(mem, enl, 0x50u)) {
+        guest::write8(mem, enl + addr::kEnlOfflineFlagOff, 1u);
+    }
 }
 
 bool is_offline_enl(const uint8_t* mem) {
@@ -402,6 +422,92 @@ void launch_offline_battle_scene(CPUState* cpu, uint8_t* mem, uint32_t lobby) {
     reset_lobby_caches();
 }
 
+bool is_scene_change_pending(const uint8_t* mem, uint8_t* out_req = nullptr, uint8_t* out_chg = nullptr,
+                             uint32_t* out_next = nullptr) {
+    uint8_t req = 0u;
+    uint8_t chg = 0u;
+    uint32_t next_id = 0xFFFFFFFFu;
+    const uint32_t scene_mgr = guest::read32(mem, 0x101E6770u, 0u);
+    if (guest::mem_ok(mem, scene_mgr, 0x170u)) {
+        req = guest::read8(mem, scene_mgr + 0x168u, 0u);
+        chg = guest::read8(mem, scene_mgr + 0x16Au, 0u);
+        next_id = guest::read32(mem, scene_mgr + 0x160u, 0xFFFFFFFFu);
+    }
+    if (out_req) *out_req = req;
+    if (out_chg) *out_chg = chg;
+    if (out_next) *out_next = next_id;
+    return req != 0u || chg != 0u;
+}
+
+bool request_lobby_scene(CPUState* cpu, uint8_t* mem) {
+    if (!cpu || !mem) return false;
+    static uint32_t s_lobby_try_count = 0u;
+    ++s_lobby_try_count;
+    const uint32_t old_r1 = cpu->r[1];
+    const uint32_t scratch = (old_r1 - 0x20u) & ~0xFu;
+    const uint32_t frame_sp = (old_r1 - 0x40u) & ~0xFu;
+    uint32_t ret = 0u;
+    if (guest::mem_ok(mem, frame_sp, 0x40u)) {
+        guest::write32(mem, frame_sp, old_r1);
+        guest::write32(mem, scratch + 0x00u, addr::kSceneStrLobby);
+        guest::write32(mem, scratch + 0x04u, addr::kSafeStringVtable);
+        cpu->r[1] = frame_sp;
+        guest::call_guest_with_frame(cpu, addr::kSceneMgrChangeSceneStr, {scratch}, &ret);
+        if (ret == 0u) {
+            guest::call_guest_with_frame(cpu, addr::kSceneMgrChangeSceneDirect, {scratch});
+            ret = 2u;
+        }
+        cpu->r[1] = old_r1;
+    }
+    uint8_t req = 0u;
+    uint8_t chg = 0u;
+    uint32_t next_id = 0xFFFFFFFFu;
+    const bool accepted = is_scene_change_pending(mem, &req, &chg, &next_id);
+    if (accepted) {
+        const uint32_t ui_mgr = guest::read32(mem, addr::kUiMgrGlobalPtr, 0u);
+        const uint32_t ui_sub = guest::mem_ok(mem, ui_mgr, 0x254u) ? guest::read32(mem, ui_mgr + 0x250u, 0u) : 0u;
+        if (ui_sub) {
+            guest::call_guest_with_frame(cpu, addr::kUiMgrOnSceneChange, {ui_sub});
+        }
+    }
+    if (ModConfigManager::instance().telemetry_log_enabled() && (accepted || (s_lobby_try_count % 30u) == 1u)) {
+        std::fprintf(stderr, "[selfplay] Scene change -> Lobby (ret=%u req=%u chg=%u next_id=%u)\n", ret, req, chg,
+                     next_id);
+        std::fflush(stderr);
+    }
+    return accepted;
+}
+
+bool maybe_auto_launch_selfplay(CPUState* cpu, uint32_t lobby) {
+    auto& sp = ai::SelfPlayTrainer::instance();
+    if (!sp.enabled() || !cpu || !cpu->mem) return false;
+    auto& mgr = ModConfigManager::instance();
+    if (mgr.is_match_active() || mgr.is_pending_offline_launch()) return false;
+    if (is_scene_change_pending(cpu->mem)) return false;
+    if (sp.target_matches() > 0u && sp.completed_matches() >= sp.target_matches()) {
+        if (guest::g_host && guest::g_host->request_quit) {
+            guest::g_host->request_quit();
+        }
+        return true;
+    }
+    if (!s_sp_has_staged_setup) {
+        sp.pick_next_match_setup(s_sp_staged_stage, s_sp_staged_rule, s_sp_staged_seed);
+        s_sp_has_staged_setup = true;
+    }
+    mgr.set_runtime_match_setup(s_sp_staged_stage, s_sp_staged_rule, s_sp_staged_seed);
+    launch_offline_battle_scene(cpu, cpu->mem, lobby);
+    if (!is_scene_change_pending(cpu->mem)) {
+        mgr.set_pending_offline_launch(false);
+        if (mgr.telemetry_log_enabled()) {
+            std::fprintf(stderr, "[selfplay] VSGame change deferred (fader busy), will retry\n");
+            std::fflush(stderr);
+        }
+        return false;
+    }
+    s_sp_has_staged_setup = false;
+    return true;
+}
+
 void reset_maintv_decision_and_open_menu(CPUState* cpu, uint32_t lobby, uint32_t main_tv, uint32_t inner) {
     if (guest::mem_ok(cpu->mem, inner, 0x280u)) {
         guest::write32(cpu->mem, inner + 0x278u, 0xFFFFFFFFu);
@@ -427,15 +533,79 @@ SPLAT_DEFINE_GUEST_HOOK(LobbyWalkStartMatchHook)
 SPLAT_DEFINE_GUEST_HOOK(LbyMainTvSetCardHook)
 SPLAT_DEFINE_GUEST_HOOK(LbyMainTvUpdateStageInfoHook)
 SPLAT_DEFINE_GUEST_HOOK(LbyMainTvUpdateHook)
+SPLAT_DEFINE_GUEST_HOOK(SelfPlayBootVpadHook)
+
+void SelfPlayBootVpadHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
+    const uint32_t vpad_buf = cpu ? cpu->r[4] : 0u;
+    Orig(cpu);
+    if (!cpu || !cpu->mem || !ai::SelfPlayTrainer::instance().enabled()) return;
+
+    int scene_id = -1;
+    const int scene = guest::active_scene_type(cpu->mem, &scene_id);
+    if (scene != s_last_sp_scene || scene_id != s_last_sp_scene_id) {
+        s_last_sp_scene = scene;
+        s_last_sp_scene_id = scene_id;
+        std::fprintf(stderr, "[selfplay] scene -> %d (id=%d)\n", scene, scene_id);
+        std::fflush(stderr);
+    }
+
+    if (scene == 2 || scene == 3 || scene == 4 || scene == 6 || scene == 7 || scene == 11) {
+        if (guest::mem_ok(cpu->mem, vpad_buf, 12u)) {
+            guest::write32(cpu->mem, vpad_buf + 0x00u, 0u);
+            guest::write32(cpu->mem, vpad_buf + 0x04u, 0u);
+            guest::write32(cpu->mem, vpad_buf + 0x08u, 0u);
+        }
+    }
+
+    if (scene != 2 || scene_id != 1) {
+        s_sp_lobby_requested = false;
+    }
+
+    auto& mgr = ModConfigManager::instance();
+    if (scene == 3 || scene == 4 || scene == 11) {
+        if (!mgr.is_match_active() && !mgr.is_pending_offline_launch()) {
+            ++s_sp_idle_frames;
+            if (s_sp_idle_frames >= 120u) {
+                s_sp_idle_frames = 0u;
+                force_offline_enl_local(cpu->mem);
+                maybe_auto_launch_selfplay(cpu, s_last_lobby_ptr);
+            }
+        } else {
+            s_sp_idle_frames = 0u;
+        }
+    } else if (scene == 2 && scene_id == 1 && !mgr.is_match_active() && !mgr.is_pending_offline_launch()) {
+        ++s_sp_idle_frames;
+        if (!s_sp_lobby_requested) {
+            if (s_sp_idle_frames >= 30u && (s_sp_idle_frames % 15u) == 0u) {
+                force_offline_enl_local(cpu->mem);
+                if (request_lobby_scene(cpu, cpu->mem)) {
+                    s_sp_lobby_requested = true;
+                    s_sp_idle_frames = 0u;
+                }
+            }
+        } else if (s_sp_idle_frames >= 180u) {
+            s_sp_lobby_requested = false;
+            s_sp_idle_frames = 0u;
+        }
+    } else {
+        s_sp_idle_frames = 0u;
+    }
+}
 
 void PlazaDoorCalcHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
-    if (cpu && cpu->mem && is_offline_enl(cpu->mem)) {
-        auto& mgr = ModConfigManager::instance();
-        if (!mgr.is_match_active()) {
-            mgr.set_can_start_here(true);
-            if (mgr.consume_start_battle_request()) {
-                launch_offline_battle_scene(cpu, cpu->mem, 0u);
-                return;
+    if (cpu && cpu->mem) {
+        if (ai::SelfPlayTrainer::instance().enabled()) force_offline_enl_local(cpu->mem);
+        if (is_offline_enl(cpu->mem)) {
+            auto& mgr = ModConfigManager::instance();
+            if (!mgr.is_match_active()) {
+                mgr.set_can_start_here(true);
+                if (maybe_auto_launch_selfplay(cpu, 0u)) {
+                    return;
+                }
+                if (mgr.consume_start_battle_request()) {
+                    launch_offline_battle_scene(cpu, cpu->mem, 0u);
+                    return;
+                }
             }
         }
     }
@@ -443,6 +613,9 @@ void PlazaDoorCalcHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
 }
 
 void LobbyPlazaOfflineHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
+    if (cpu && cpu->mem && ai::SelfPlayTrainer::instance().enabled()) {
+        force_offline_enl_local(cpu->mem);
+    }
     if (!cpu || !cpu->mem || !is_offline_enl(cpu->mem)) {
         Orig(cpu);
         return;
@@ -454,6 +627,9 @@ void LobbyPlazaOfflineHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
         s_last_lobby_ptr = lobby;
     }
     ModConfigManager::instance().set_can_start_here(true);
+    if (maybe_auto_launch_selfplay(cpu, lobby)) {
+        return;
+    }
 
     // Redirect fresh offline Deca Tower entry directly into Lobby::State::cMainMenu
     if (!s_redirected_this_lobby && lobby) {
@@ -471,12 +647,18 @@ void LobbyPlazaOfflineHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
 }
 
 void LobbyLogInHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
+    if (cpu && cpu->mem && ai::SelfPlayTrainer::instance().enabled()) {
+        force_offline_enl_local(cpu->mem);
+    }
     if (!cpu || !cpu->mem || !is_offline_enl(cpu->mem)) {
         Orig(cpu);
         return;
     }
     const uint32_t lobby = cpu->r[3];
     ModConfigManager::instance().set_can_start_here(true);
+    if (maybe_auto_launch_selfplay(cpu, lobby)) {
+        return;
+    }
     if (lobby) {
         s_last_lobby_ptr = lobby;
         s_redirected_this_lobby = true;
@@ -493,23 +675,32 @@ void LobbyLogInHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
 }
 
 void LobbyMainMenuHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
-    if (cpu && cpu->mem && is_offline_enl(cpu->mem)) {
-        const uint32_t lobby = cpu->r[3];
-        s_last_lobby_ptr = lobby;
-        auto& mgr = ModConfigManager::instance();
-        mgr.set_can_start_here(true);
-        if (mgr.consume_start_battle_request()) {
-            launch_offline_battle_scene(cpu, cpu->mem, lobby);
+    if (cpu && cpu->mem) {
+        if (ai::SelfPlayTrainer::instance().enabled()) force_offline_enl_local(cpu->mem);
+        if (is_offline_enl(cpu->mem)) {
+            const uint32_t lobby = cpu->r[3];
+            s_last_lobby_ptr = lobby;
+            auto& mgr = ModConfigManager::instance();
+            mgr.set_can_start_here(true);
+            if (maybe_auto_launch_selfplay(cpu, lobby)) {
+                return;
+            }
+            if (mgr.consume_start_battle_request()) {
+                launch_offline_battle_scene(cpu, cpu->mem, lobby);
+                return;
+            }
+            Orig(cpu);
+            update_maintv_offline_card(cpu->mem, lobby);
             return;
         }
-        Orig(cpu);
-        update_maintv_offline_card(cpu->mem, lobby);
-        return;
     }
     Orig(cpu);
 }
 
 void LobbyMainMenuDecideHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
+    if (cpu && cpu->mem && ai::SelfPlayTrainer::instance().enabled()) {
+        force_offline_enl_local(cpu->mem);
+    }
     if (!cpu || !cpu->mem || !is_offline_enl(cpu->mem)) {
         Orig(cpu);
         return;
@@ -519,6 +710,9 @@ void LobbyMainMenuDecideHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
     s_last_lobby_ptr = lobby;
     auto& mgr = ModConfigManager::instance();
     mgr.set_can_start_here(true);
+    if (maybe_auto_launch_selfplay(cpu, lobby)) {
+        return;
+    }
     if (mgr.consume_start_battle_request()) {
         launch_offline_battle_scene(cpu, cpu->mem, lobby);
         return;
@@ -652,9 +846,13 @@ void install(const SplatModHost* host) {
     LbyMainTvSetCardHook::InstallAt(host, addr::kLbyMainTvSetCard, HookPriority::HIGH);
     LbyMainTvUpdateStageInfoHook::InstallAt(host, addr::kLbyMainTvUpdateStageInfo, HookPriority::HIGH);
     LbyMainTvUpdateHook::InstallAt(host, addr::kLbyMainTvUpdate, HookPriority::HIGH);
+    if (ai::SelfPlayTrainer::instance().enabled()) {
+        SelfPlayBootVpadHook::InstallAt(host, addr::kVpadReadAddr, HookPriority::HIGH);
+    }
 }
 
 void uninstall(const SplatModHost* host) {
+    SelfPlayBootVpadHook::Uninstall(host);
     LbyMainTvUpdateHook::Uninstall(host);
     LbyMainTvUpdateStageInfoHook::Uninstall(host);
     LbyMainTvSetCardHook::Uninstall(host);
@@ -665,6 +863,7 @@ void uninstall(const SplatModHost* host) {
     LobbyLogInHook::Uninstall(host);
     LobbyPlazaOfflineHook::Uninstall(host);
     PlazaDoorCalcHook::Uninstall(host);
+    s_sp_has_staged_setup = false;
     reset_lobby_caches();
 }
 

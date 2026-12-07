@@ -3,6 +3,7 @@
 #include "ai_imitation.h"
 #include "ai_map_nav.h"
 #include "ai_perception.h"
+#include "ai_selfplay.h"
 #include "ai_stage_kcl.h"
 #include "ai_weapons.h"
 #include "gambit_addrs.h"
@@ -1481,13 +1482,845 @@ void test_shareable_demo_packs_merge_dedup_and_json_report() {
     std::filesystem::remove_all(tmp_dir, ec);
 }
 
+void test_selfplay_evolution_and_persistence() {
+    std::error_code ec;
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "offline_battle_selfplay_unit_test";
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    auto& imit = ImitationManager::instance();
+    imit.set_data_dir(tmp_dir.string());
+    imit.reset_all_data();
+
+    auto& sp = SelfPlayTrainer::instance();
+    sp.configure_for_test(tmp_dir.string(), 2, 1200u, 0.08f, 0.05f);
+    REQUIRE(sp.enabled());
+    REQUIRE(sp.match_tick_limit() == 1200u);
+
+    const LearnedPlaystyleModel base_champ = sp.champion_snapshot();
+    REQUIRE(base_champ.total_samples >= 200u);
+
+    const auto mirrored = sp.pick_mirrored_team_weapons(0x12345678u);
+    for (int wid : mirrored) {
+        REQUIRE(get_weapon_profile(wid).weapon_set_id == wid);
+    }
+
+    StageNavigator nav;
+    nav.init_for_stage(3, BattleRule::SplatZones);
+    nav.calibrate_from_spawns({-40.0f, 0.0f, 60.0f}, {40.0f, 0.0f, -60.0f});
+
+    sp.begin_match(3, BattleRule::SplatZones);
+    const LearnedPlaystyleModel* alpha_m = sp.model_for_team(0);
+    const LearnedPlaystyleModel* bravo_m = sp.model_for_team(1);
+    REQUIRE(alpha_m != nullptr && bravo_m != nullptr);
+    // Antithetic symmetry around interior MLP weights
+    REQUIRE(std::abs((alpha_m->w1[0][0] + bravo_m->w1[0][0]) - 2.0f * base_champ.w1[0][0]) < 1e-4f);
+    const float eps_sign = alpha_m->w1[0][0] - base_champ.w1[0][0];
+
+    std::array<PlayerObservation, 8> obs{};
+    for (int s = 0; s < 8; ++s) {
+        obs[static_cast<size_t>(s)].valid = true;
+        obs[static_cast<size_t>(s)].slot = s;
+        obs[static_cast<size_t>(s)].team = (s < 4) ? 0 : 1;
+        obs[static_cast<size_t>(s)].alive = true;
+        obs[static_cast<size_t>(s)].ink_norm = 0.8f;
+        obs[static_cast<size_t>(s)].pos = (s < 4) ? Vec3{-5.0f * s, 0.0f, 10.0f} : Vec3{15.0f, 0.0f, -20.0f};
+    }
+    std::array<InkSample, 8> foot_ink{
+        InkSample::Friendly, InkSample::Friendly, InkSample::Friendly, InkSample::Friendly,
+        InkSample::Neutral,  InkSample::Neutral,  InkSample::Neutral,  InkSample::Neutral,
+    };
+    std::array<int, 8> unstucks{};
+    std::array<bool, 8> shooting{true, true, false, false, false, false, false, false};
+    RankedObjectiveState obj{};
+    obj.valid = true;
+    obj.rule = BattleRule::SplatZones;
+    obj.zone_count = 1;
+    obj.zone_owner[0] = 0;
+
+    for (uint32_t f = 1u; f <= 30u; ++f) {
+        // Alpha explores distinct cells and splats a Bravo bot on tick 15
+        obs[0].pos = {-20.0f + static_cast<float>(f) * 1.5f, 0.0f, 15.0f - static_cast<float>(f)};
+        obs[4].alive = (f != 15u);
+        obs[5].damage = static_cast<float>(f) * 2.0f;
+        sp.record_tick(f, obs, foot_ink, unstucks, shooting, obj, nav);
+    }
+
+    const bool done1 = sp.finish_match(30u);
+    REQUIRE(!done1);
+    REQUIRE(sp.last_alpha_score() > sp.last_bravo_score());
+
+    const LearnedPlaystyleModel updated = sp.champion_snapshot();
+    REQUIRE(updated.matches_recorded == base_champ.matches_recorded + 1u);
+    REQUIRE((updated.stages_covered_mask & (1u << 3u)) != 0u);
+    // Gradient step moved w1[0][0] in the winning Alpha (+eps) direction
+    if (std::abs(eps_sign) > 1e-6f) {
+        REQUIRE((updated.w1[0][0] - base_champ.w1[0][0]) * eps_sign > 0.0f);
+    }
+
+    LearnedPlaystyleModel loaded{};
+    REQUIRE(read_learned_model_file((tmp_dir / "offline_battle_learned.bin").string(), loaded));
+    REQUIRE(loaded.magic == 0x53504C4Du);
+    REQUIRE(loaded.version == 1u);
+    REQUIRE(loaded.matches_recorded == updated.matches_recorded);
+    REQUIRE(std::filesystem::exists(tmp_dir / "offline_battle_selfplay.csv", ec));
+
+    sp.begin_match(3, BattleRule::SplatZones);
+    // Test interleaved rule & stage rotation across consecutive match setups
+    int st0 = -1, st1 = -1, st2 = -1, st3 = -1;
+    BattleRule r0{}, r1{}, r2{}, r3{};
+    uint32_t seed0 = 0, seed1 = 0, seed2 = 0, seed3 = 0;
+    sp.pick_next_match_setup(st0, r0, seed0);
+    sp.pick_next_match_setup(st1, r1, seed1);
+    sp.pick_next_match_setup(st2, r2, seed2);
+    sp.pick_next_match_setup(st3, r3, seed3);
+    REQUIRE(st1 == (st0 + 1) % 16);
+    REQUIRE(st2 == (st0 + 2) % 16);
+    REQUIRE(st3 == (st0 + 3) % 16);
+    REQUIRE(r0 != r1);
+    REQUIRE(r1 != r2);
+    REQUIRE(r2 != r3);
+    REQUIRE(r0 != r2);
+
+    // Record strongly biased winning-team actions (Alpha) and verify supervised MLP step shifts shoot_prob up
+    LearnedPlaystyleModel before_sup = sp.champion_snapshot();
+    float probe_feat[kImitFeatureDim]{0.2f, 0.8f, 0.5f, 0.1f, 0.9f, 0.7f, 0.85f, 0.1f,
+                                       1.0f, 0.5f, 0.2f, 0.4f, 0.6f, 0.3f, 0.5f, 0.0f};
+    const float shoot_before = evaluate_mlp(before_sup, probe_feat).shoot_prob;
+    BotControlOutput win_act{};
+    win_act.shoot = true;
+    win_act.squid = false;
+    win_act.jump = false;
+    win_act.sub = false;
+    for (uint32_t f = 12u; f <= 360u; f += 12u) {
+        sp.record_bot_action(f, 0, probe_feat, win_act);
+    }
+    for (uint32_t f = 1u; f <= 30u; ++f) {
+        obs[0].pos = {-20.0f + static_cast<float>(f) * 1.5f, 0.0f, 15.0f - static_cast<float>(f)};
+        obs[4].alive = (f != 15u);
+        obs[5].damage = static_cast<float>(f) * 2.0f;
+        sp.record_tick(f, obs, foot_ink, unstucks, shooting, obj, nav);
+    }
+    const bool done2 = sp.finish_match(30u);
+    REQUIRE(done2);
+    const LearnedPlaystyleModel after_sup = sp.champion_snapshot();
+    const float shoot_after = evaluate_mlp(after_sup, probe_feat).shoot_prob;
+    REQUIRE(shoot_after > shoot_before - 0.01f);
+
+    imit.reset_all_data();
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+void test_merge_learned_models() {
+    LearnedPlaystyleModel base{};
+    base.magic = 0x53504C4Du;
+    base.version = 1u;
+    base.matches_recorded = 10u;
+    base.total_samples = 1000u;
+    base.stages_covered_mask = (1u << 1u);
+    base.stage_heatmap[1][5 * kImitHeatmapDim + 5] = 0.6f;
+
+    LearnedPlaystyleModel w1 = base;
+    w1.matches_recorded = 13u; // +3 delta
+    w1.total_samples = 1400u;   // +400 delta
+    w1.stages_covered_mask |= (1u << 2u);
+    w1.learned_swim_rate = 0.50f;
+    w1.learned_aggression = 0.90f;
+    w1.w1[0][0] = 0.40f;
+    w1.b2[1] = -0.20f;
+    w1.stage_heatmap[2][14 * kImitHeatmapDim + 12] = 0.90f;
+    w1.stage_heatmap[1][5 * kImitHeatmapDim + 5] = 0.80f;
+
+    LearnedPlaystyleModel w2 = base;
+    w2.matches_recorded = 15u; // +5 delta
+    w2.total_samples = 1600u;   // +600 delta
+    w2.stages_covered_mask |= (1u << 4u);
+    w2.learned_swim_rate = 0.70f;
+    w2.learned_aggression = 1.10f;
+    w2.w1[0][0] = 0.80f;
+    w2.b2[1] = 0.60f;
+    w2.stage_heatmap[4][10 * kImitHeatmapDim + 18] = 0.95f;
+    w2.stage_heatmap[1][5 * kImitHeatmapDim + 5] = 0.40f;
+
+    LearnedPlaystyleModel merged{};
+    REQUIRE(merge_learned_models({w1, w2}, &base, merged));
+    REQUIRE(merged.magic == 0x53504C4Du);
+    REQUIRE(merged.version == 1u);
+    REQUIRE(merged.matches_recorded == 18u); // 10 + 3 + 5
+    REQUIRE(merged.total_samples == 2000u);  // 1000 + 400 + 600
+    REQUIRE((merged.stages_covered_mask & (1u << 1u)) != 0u);
+    REQUIRE((merged.stages_covered_mask & (1u << 2u)) != 0u);
+    REQUIRE((merged.stages_covered_mask & (1u << 4u)) != 0u);
+    REQUIRE(std::abs(merged.learned_swim_rate - 0.60f) < 1e-4f);
+    REQUIRE(std::abs(merged.learned_aggression - 1.00f) < 1e-4f);
+    REQUIRE(std::abs(merged.w1[0][0] - 0.60f) < 1e-4f);
+    REQUIRE(std::abs(merged.b2[1] - 0.20f) < 1e-4f);
+    REQUIRE(std::abs(merged.stage_heatmap[1][5 * kImitHeatmapDim + 5] - 0.60f) < 1e-4f);
+    REQUIRE(std::abs(merged.stage_heatmap[2][14 * kImitHeatmapDim + 12] - 0.90f) < 1e-4f);
+    REQUIRE(std::abs(merged.stage_heatmap[4][10 * kImitHeatmapDim + 18] - 0.95f) < 1e-4f);
+    REQUIRE(merged.stage_waypoint_count[2] >= 1u);
+    REQUIRE(merged.stage_waypoint_count[4] >= 1u);
+
+    // Variance-preserving batched ES scaling (sqrt(N) relative to base)
+    LearnedPlaystyleModel merged_es{};
+    w1.learned_aggression = 1.10f; // +0.10 from base 1.00
+    w2.learned_aggression = 1.10f; // +0.10 from base 1.00
+    base.learned_aggression = 1.00f;
+    w1.w1[0][0] = 0.20f;
+    w2.w1[0][0] = 0.20f;
+    base.w1[0][0] = 0.00f;
+    REQUIRE(merge_learned_models({w1, w2}, &base, merged_es, true));
+    const float expected_aggr = 1.00f + std::sqrt(2.0f) * 0.10f;
+    const float expected_w = std::sqrt(2.0f) * 0.20f;
+    REQUIRE(std::abs(merged_es.learned_aggression - expected_aggr) < 1e-4f);
+    REQUIRE(std::abs(merged_es.w1[0][0] - expected_w) < 1e-4f);
+}
+
+void set_test_env(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value && *value) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+void test_selfplay_env_rule_mapping() {
+    struct RuleCase {
+        const char* env_val;
+        BattleRule expected;
+    };
+    const RuleCase cases[] = {
+        {"turf", BattleRule::TurfWar},
+        {"zones", BattleRule::SplatZones},
+        {"tower", BattleRule::TowerControl},
+        {"rainmaker", BattleRule::Rainmaker},
+    };
+    set_test_env("OFFLINE_BATTLE_SELFPLAY", "1");
+    set_test_env("OFFLINE_BATTLE_SELFPLAY_STAGE", "0");
+    auto& trainer = SelfPlayTrainer::instance();
+    for (const auto& c : cases) {
+        set_test_env("OFFLINE_BATTLE_SELFPLAY_RULE", c.env_val);
+        trainer.init("");
+        int stage = -1;
+        BattleRule rule = BattleRule::TurfWar;
+        uint32_t seed = 0u;
+        trainer.pick_next_match_setup(stage, rule, seed);
+        REQUIRE(stage == 0);
+        REQUIRE(rule == c.expected);
+    }
+    set_test_env("OFFLINE_BATTLE_SELFPLAY_RULE", "");
+    set_test_env("OFFLINE_BATTLE_SELFPLAY_STAGE", "");
+    set_test_env("OFFLINE_BATTLE_SELFPLAY", "");
+    trainer.init("");
+    REQUIRE(!trainer.enabled());
+}
+
+void test_continuous_overpaint_gate_and_selfplay_wasted_ink_penalty() {
+    // Part 1: Verify continuous overpaint suppression threshold above old 0.25 dead zone
+    StageNavigator nav;
+    nav.init_for_stage(1, BattleRule::TurfWar);
+
+    std::array<PlayerObservation, 8> obs{};
+    for (int s = 0; s < 8; ++s) {
+        obs[static_cast<size_t>(s)].valid = true;
+        obs[static_cast<size_t>(s)].slot = s;
+        obs[static_cast<size_t>(s)].team = (s < 4) ? 0 : 1;
+        obs[static_cast<size_t>(s)].weapon_id = 1040;
+        obs[static_cast<size_t>(s)].alive = (s == 1);
+        obs[static_cast<size_t>(s)].ink_norm = 0.90f;
+        obs[static_cast<size_t>(s)].pos = {0.0f, 0.0f, 0.0f};
+        obs[static_cast<size_t>(s)].forward = {1.0f, 0.0f, 0.0f};
+    }
+
+    BotSenseSnapshot friendly_sense{};
+    friendly_sense.underfoot = InkSample::Friendly;
+    friendly_sense.live_underfoot = InkSample::Friendly;
+    friendly_sense.has_live_floor_ink = true;
+    friendly_sense.ahead_short = InkSample::Friendly;
+    friendly_sense.ahead_mid = InkSample::Neutral;
+    friendly_sense.has_unpainted_target = true;
+    friendly_sense.unpainted_target_dist = 6.0f;
+    friendly_sense.unpainted_ink_target = {6.0f, 0.0f, 0.0f};
+
+    TeamDirective turf_dir{};
+    turf_dir.role = TeamRole::TurfPainter;
+    turf_dir.goal_node = 14;
+    turf_dir.has_live_objective_pos = true;
+    turf_dir.objective_pos = {6.0f, 0.0f, 0.0f};
+
+    // b2[0] = -0.20 => shoot_prob ~= 0.450; b2[1] = 0.0 => squid_prob = 0.500
+    LearnedPlaystyleModel low_overpaint{};
+    low_overpaint.magic = 0x53504C4Du;
+    low_overpaint.version = 1u;
+    low_overpaint.total_samples = 500u;
+    low_overpaint.b2[0] = -0.20f;
+    low_overpaint.b2[1] = 0.0f;
+    low_overpaint.learned_paint_on_friendly_rate = 0.30f; // Above old 0.25 cutoff; thresh ~= 0.571 > 0.450
+
+    BotBrain bot_low;
+    bot_low.init(1, 0, 1040, Difficulty::Hard, 606u);
+    const auto out_low = bot_low.tick(obs, friendly_sense, turf_dir, nav, {}, 1.0f / 60.0f, 1u, &low_overpaint, 0.85f);
+    REQUIRE(bot_low.state() == BotState::PaintTurf);
+    REQUIRE(!out_low.shoot);
+    REQUIRE(out_low.squid);
+
+    LearnedPlaystyleModel high_overpaint = low_overpaint;
+    high_overpaint.learned_paint_on_friendly_rate = 0.49f; // thresh ~= 0.361 < 0.450
+    BotBrain bot_high;
+    bot_high.init(1, 0, 1040, Difficulty::Hard, 606u);
+    const auto out_high =
+        bot_high.tick(obs, friendly_sense, turf_dir, nav, {}, 1.0f / 60.0f, 1u, &high_overpaint, 0.85f);
+    REQUIRE(bot_high.state() == BotState::PaintTurf);
+    REQUIRE(out_high.shoot);
+
+    // Part 2 & Part 3: Smart wasted-ink escalation (>20 ticks dry) + stronger friendly-ink swim reward
+    std::error_code ec;
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "splatpc_overpaint_penalty_test";
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    auto& imit = ImitationManager::instance();
+    imit.set_data_dir(tmp_dir.string());
+    imit.reset_all_data();
+
+    auto& sp = SelfPlayTrainer::instance();
+    sp.configure_for_test(tmp_dir.string(), 2, 1200u, 0.06f, 0.05f);
+
+    auto run_overpaint_vs_swim = [&](uint32_t ticks) -> std::pair<float, float> {
+        sp.begin_match(1, BattleRule::TurfWar);
+        std::array<PlayerObservation, 8> sp_obs{};
+        sp_obs[0].valid = true;
+        sp_obs[0].slot = 0;
+        sp_obs[0].team = 0;
+        sp_obs[0].alive = true;
+        sp_obs[0].ink_norm = 0.9f;
+        sp_obs[0].pos = {-40.0f, 0.0f, 40.0f};
+        sp_obs[0].submerged = false;
+
+        sp_obs[4].valid = true;
+        sp_obs[4].slot = 4;
+        sp_obs[4].team = 1;
+        sp_obs[4].alive = true;
+        sp_obs[4].ink_norm = 0.9f;
+        sp_obs[4].pos = {40.0f, 0.0f, -40.0f};
+        sp_obs[4].submerged = true;
+        sp_obs[4].vel = {5.0f, 0.0f, 0.0f};
+
+        std::array<InkSample, 8> foot{};
+        foot[0] = InkSample::Friendly;
+        foot[4] = InkSample::Friendly;
+        std::array<int, 8> unstucks{};
+        std::array<bool, 8> shooting{};
+        shooting[0] = true;
+        RankedObjectiveState obj{};
+        for (uint32_t f = 1u; f <= ticks; ++f) {
+            sp.record_tick(f, sp_obs, foot, unstucks, shooting, obj, nav);
+        }
+        (void)sp.finish_match(ticks);
+        return {sp.last_alpha_score(), sp.last_bravo_score()};
+    };
+
+    const auto [alpha_60, bravo_60] = run_overpaint_vs_swim(60u);
+    REQUIRE(bravo_60 > alpha_60 + 4.5f);
+
+    const auto [alpha_10, bravo_10] = run_overpaint_vs_swim(10u);
+    (void)bravo_10;
+    REQUIRE(alpha_60 < alpha_10 - 2.0f);
+
+    imit.reset_all_data();
+    set_test_env("OFFLINE_BATTLE_SELFPLAY", "");
+    sp.init("");
+    REQUIRE(!sp.enabled());
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+void test_splatoon1_weapon_role_playbooks() {
+    // 1. Paint rating differentiates real turf painters from Blasters and Chargers
+    const auto& jr = get_weapon_profile(1010);
+    const auto& roller = get_weapon_profile(2010);
+    const auto& brush = get_weapon_profile(2031);
+    const auto& blaster = get_weapon_profile(1111);
+    const auto& charger = get_weapon_profile(4010);
+    REQUIRE(weapon_paint_rating(roller) >= 0.85f);
+    REQUIRE(weapon_paint_rating(brush) >= 0.85f);
+    REQUIRE(weapon_paint_rating(jr) >= 0.85f);
+    REQUIRE(weapon_paint_rating(blaster) <= 0.30f);
+    REQUIRE(weapon_paint_rating(charger) <= 0.30f);
+    REQUIRE(is_fast_objective_runner(brush));
+    REQUIRE(!is_fast_objective_runner(charger));
+
+    // 2. TeamDirector assigns roles by weapon class & prioritizes Brush for dropped Rainmaker pickup
+    StageNavigator nav;
+    nav.init_for_stage(0, BattleRule::TurfWar);
+    TeamDirector dir;
+    std::array<PlayerObservation, 8> obs{};
+    const int ids[4] = {1111, 4010, 2010, 2031}; // Blaster, Splat Charger, Splat Roller, Inkbrush Nouveau
+    for (int s = 0; s < 4; ++s) {
+        obs[static_cast<size_t>(s)].valid = true;
+        obs[static_cast<size_t>(s)].slot = s;
+        obs[static_cast<size_t>(s)].team = 0;
+        obs[static_cast<size_t>(s)].alive = true;
+        obs[static_cast<size_t>(s)].weapon_id = ids[s];
+        obs[static_cast<size_t>(s)].pos = {static_cast<float>(s) * 2.0f, 0.0f, 0.0f};
+        obs[static_cast<size_t>(s)].ink_norm = 0.90f;
+    }
+    dir.update(0, BattleRule::TurfWar, Difficulty::Hard, 0.25f, obs, nav, 120u);
+    REQUIRE(dir.directive_for(0).role != TeamRole::TurfPainter);
+    REQUIRE(dir.directive_for(1).role == TeamRole::ObjectiveAnchor);
+    REQUIRE(dir.directive_for(2).role == TeamRole::TurfPainter);
+
+    StageNavigator rm_nav;
+    rm_nav.init_for_stage(0, BattleRule::Rainmaker);
+    RankedObjectiveState rm{};
+    rm.valid = true;
+    rm.has_primary_pos = true;
+    rm.primary_pos = {0.0f, 0.0f, 0.0f};
+    rm.owner_team = -1;
+    rm.carrier_slot = -1;
+    rm.gachihoko_state = 1; // Shield down -> race to pick up Rainmaker
+    obs[0].pos = {2.0f, 0.0f, 0.0f}; // Blaster is slightly closer than Brush
+    obs[3].pos = {5.0f, 0.0f, 0.0f}; // Inkbrush Nouveau gets fast-runner pickup bonus (-8.0*ws)
+    dir.update(0, BattleRule::Rainmaker, Difficulty::Hard, 0.30f, obs, rm_nav, 180u, &rm);
+    REQUIRE(dir.directive_for(3).pickup_rainmaker);
+
+    // 3. Roller rolls continuously on safe PaintTurf, flick-cycles in contested zone, and jump-flicks in EngageEnemy
+    BotBrain roller_bot;
+    roller_bot.init(2, 0, 2010, Difficulty::Hard);
+    BotSenseSnapshot safe_paint{};
+    safe_paint.underfoot = InkSample::Neutral;
+    safe_paint.ahead_short = InkSample::Neutral;
+    safe_paint.has_unpainted_target = true;
+    safe_paint.unpainted_target_dist = 4.0f;
+    safe_paint.unpainted_ink_target = {0.0f, 0.0f, -4.0f};
+    TeamDirective roller_paint_dir{};
+    roller_paint_dir.role = TeamRole::TurfPainter;
+    roller_paint_dir.objective_pos = {0.0f, 0.0f, -15.0f};
+    const std::vector<float> zero_pen(24, 0.0f);
+    std::array<PlayerObservation, 8> solo_obs{};
+    solo_obs[2] = obs[2];
+    solo_obs[2].pos = {0.0f, 0.0f, 0.0f};
+    int roll_shoot_ticks = 0;
+    for (uint32_t f = 1; f <= 30u; ++f) {
+        const auto out = roller_bot.tick(solo_obs, safe_paint, roller_paint_dir, nav, zero_pen, 1.0f / 60.0f, f);
+        if (out.shoot) ++roll_shoot_ticks;
+    }
+    REQUIRE(roll_shoot_ticks == 30);
+
+    BotBrain zone_roller;
+    zone_roller.init(2, 0, 2010, Difficulty::Hard);
+    TeamDirective zone_dir = roller_paint_dir;
+    zone_dir.paint_zone_interior = true;
+    int zone_shoot_ticks = 0;
+    for (uint32_t f = 1; f <= 40u; ++f) {
+        const auto out = zone_roller.tick(solo_obs, safe_paint, zone_dir, rm_nav, zero_pen, 1.0f / 60.0f, f);
+        if (out.shoot) ++zone_shoot_ticks;
+    }
+    REQUIRE(zone_shoot_ticks > 0 && zone_shoot_ticks < 40);
+
+    BotBrain duel_roller;
+    duel_roller.init(2, 0, 2010, Difficulty::Hard);
+    std::array<PlayerObservation, 8> duel_obs = solo_obs;
+    duel_obs[4].valid = true;
+    duel_obs[4].slot = 4;
+    duel_obs[4].team = 1;
+    duel_obs[4].alive = true;
+    duel_obs[4].pos = {0.0f, 0.0f, -6.5f};
+    BotSenseSnapshot enemy_close{};
+    enemy_close.underfoot = InkSample::Neutral;
+    enemy_close.ahead_short = InkSample::Neutral;
+    enemy_close.visible_enemy_slot = 4;
+    enemy_close.primary_threat_slot = 4;
+    enemy_close.threat_dist = 6.5f;
+    enemy_close.has_direct_los = true;
+    int roller_jumps = 0;
+    for (uint32_t f = 1; f <= 20u; ++f) {
+        const auto out = duel_roller.tick(duel_obs, enemy_close, roller_paint_dir, nav, zero_pen, 1.0f / 60.0f, f);
+        if (out.jump) ++roller_jumps;
+    }
+    REQUIRE(roller_jumps >= 1);
+
+    // 4. Inkbrush Nouveau brush-sprints (holds ZR continuously) over enemy ink while flanking
+    BotBrain brush_bot;
+    brush_bot.init(3, 0, 2031, Difficulty::Hard);
+    std::array<PlayerObservation, 8> brush_obs{};
+    brush_obs[3].valid = true;
+    brush_obs[3].slot = 3;
+    brush_obs[3].team = 0;
+    brush_obs[3].alive = true;
+    brush_obs[3].weapon_id = 2031;
+    brush_obs[3].pos = {0.0f, 0.0f, 0.0f};
+    brush_obs[3].ink_norm = 0.85f;
+    BotSenseSnapshot enemy_ink_sense{};
+    enemy_ink_sense.underfoot = InkSample::Enemy;
+    enemy_ink_sense.ahead_short = InkSample::Enemy;
+    TeamDirective flank_dir{};
+    flank_dir.role = TeamRole::Flanker;
+    flank_dir.objective_pos = {0.0f, 0.0f, -30.0f};
+    int sprint_ticks = 0;
+    for (uint32_t f = 1; f <= 20u; ++f) {
+        const auto out = brush_bot.tick(brush_obs, enemy_ink_sense, flank_dir, rm_nav, zero_pen, 1.0f / 60.0f, f);
+        if (out.shoot && !out.squid) ++sprint_ticks;
+    }
+    REQUIRE(sprint_ticks == 20);
+
+    // 5. Blaster avoids PaintTurf when not TurfPainter and backpedals inside blast_min
+    BotBrain blaster_bot;
+    blaster_bot.init(0, 0, 1111, Difficulty::Hard);
+    std::array<PlayerObservation, 8> blaster_obs = duel_obs;
+    blaster_obs[0] = obs[0];
+    blaster_obs[0].pos = {0.0f, 0.0f, 0.0f};
+    blaster_obs[4].pos = {0.0f, 0.0f, -5.0f};
+    TeamDirective blaster_dir{};
+    blaster_dir.role = TeamRole::MidSkirmisher;
+    blaster_dir.objective_pos = {0.0f, 0.0f, -30.0f};
+    blaster_bot.tick(blaster_obs, safe_paint, blaster_dir, nav, zero_pen, 1.0f / 60.0f, 10u);
+    REQUIRE(blaster_bot.state() != BotState::PaintTurf);
+
+    BotSenseSnapshot too_close = enemy_close;
+    too_close.threat_dist = 5.0f; // < 0.68 * 14.0f (Custom Blaster blast_min = 9.52)
+    const auto b_out = blaster_bot.tick(blaster_obs, too_close, blaster_dir, nav, zero_pen, 1.0f / 60.0f, 11u);
+    REQUIRE(blaster_bot.state() == BotState::EngageEnemy);
+    REQUIRE(b_out.move_dir.z > 0.1f); // Backpedaling away from -Z enemy toward +Z
+
+    // 6. Charger retreats earlier (0.82 * retreat_thresh) than a Shooter across seeds under identical damage
+    float charger_retreat_sum = 0.0f;
+    float shooter_retreat_sum = 0.0f;
+    TeamDirective anchor_dir{};
+    anchor_dir.role = TeamRole::ObjectiveAnchor;
+    anchor_dir.objective_pos = {0.0f, 0.0f, -20.0f};
+    for (uint32_t sd = 1u; sd <= 8u; ++sd) {
+        auto find_retreat_dmg = [&](int weapon_id) -> float {
+            for (float dmg = 30.0f; dmg <= 60.0f; dmg += 1.0f) {
+                BotBrain b;
+                b.init(1, 0, weapon_id, Difficulty::Hard, sd);
+                std::array<PlayerObservation, 8> o{};
+                o[1].valid = true;
+                o[1].slot = 1;
+                o[1].team = 0;
+                o[1].alive = true;
+                o[1].weapon_id = weapon_id;
+                o[1].ink_norm = 0.90f;
+                o[1].damage = dmg;
+                b.tick(o, safe_paint, anchor_dir, nav, zero_pen, 1.0f / 60.0f, 20u);
+                if (b.state() == BotState::RetreatHeal) return dmg;
+            }
+            return 99.0f;
+        };
+        charger_retreat_sum += find_retreat_dmg(4010);
+        shooter_retreat_sum += find_retreat_dmg(1040);
+    }
+    REQUIRE(charger_retreat_sum < shooter_retreat_sum * 0.90f);
+}
+
+void test_team_archetypes_and_splatoon1_kits() {
+    // 1. Every full team has a dedicated Mid Slayer (MidSkirmisher) AND an early Base Inker -> Mid Defender (TurfPainter)
+    StageNavigator nav;
+    nav.init_for_stage(0, BattleRule::TurfWar);
+    TeamDirector dir;
+    std::array<PlayerObservation, 8> obs{};
+    const int team_wpns[4] = {1040, 1010, 4010, 2031}; // Splattershot, Jr., Splat Charger, Inkbrush Nouveau
+    for (int s = 0; s < 4; ++s) {
+        obs[static_cast<size_t>(s)].valid = true;
+        obs[static_cast<size_t>(s)].slot = s;
+        obs[static_cast<size_t>(s)].team = 0;
+        obs[static_cast<size_t>(s)].alive = true;
+        obs[static_cast<size_t>(s)].weapon_id = team_wpns[s];
+        obs[static_cast<size_t>(s)].pos = {static_cast<float>(s) * 2.0f, 0.0f, 0.0f};
+        obs[static_cast<size_t>(s)].ink_norm = 0.90f;
+    }
+    dir.update(0, BattleRule::TurfWar, Difficulty::Hard, 0.10f, obs, nav, 120u);
+    int mid_count = 0;
+    int paint_count = 0;
+    for (int s = 0; s < 4; ++s) {
+        if (dir.directive_for(s).role == TeamRole::MidSkirmisher) ++mid_count;
+        if (dir.directive_for(s).role == TeamRole::TurfPainter) ++paint_count;
+    }
+    REQUIRE(mid_count >= 1);
+    REQUIRE(paint_count >= 1);
+
+    // 2. TurfPainter targets home turf early (progress=0.10) then rotates forward to mid later (progress=0.55)
+    const DifficultyProfile hard_prof = profile_for(Difficulty::Hard);
+    const std::vector<float> zero_pen(24, 0.0f);
+    const int early_node = nav.pick_goal_node(TeamRole::TurfPainter, 0, -1, 0.10f, hard_prof, zero_pen, 7u, nullptr);
+    const int mid_node = nav.pick_goal_node(TeamRole::TurfPainter, 0, -1, 0.55f, hard_prof, zero_pen, 7u, nullptr);
+    REQUIRE(early_node >= 0 && early_node < static_cast<int>(nav.nodes().size()));
+    REQUIRE(mid_node >= 0 && mid_node < static_cast<int>(nav.nodes().size()));
+    float early_u = 0.0f, early_v = 0.0f, early_y = 0.0f;
+    float mid_u = 0.0f, mid_v = 0.0f, mid_y = 0.0f;
+    world_to_team_uv(nav.nodes()[static_cast<size_t>(early_node)].pos, nav, 0, early_u, early_v, early_y);
+    world_to_team_uv(nav.nodes()[static_cast<size_t>(mid_node)].pos, nav, 0, mid_u, mid_v, mid_y);
+    REQUIRE(early_u < -0.10f);
+    REQUIRE(mid_u > early_u);
+
+    // 3. MidSkirmisher aggressively pursues wounded enemy beyond baseline Shooter range
+    BotBrain skirmisher;
+    skirmisher.init(0, 0, 1040, Difficulty::Hard, 1u);
+    std::array<PlayerObservation, 8> hunt_obs{};
+    hunt_obs[0].valid = true;
+    hunt_obs[0].slot = 0;
+    hunt_obs[0].team = 0;
+    hunt_obs[0].alive = true;
+    hunt_obs[0].weapon_id = 1040;
+    hunt_obs[0].ink_norm = 0.90f;
+    hunt_obs[4].valid = true;
+    hunt_obs[4].slot = 4;
+    hunt_obs[4].team = 1;
+    hunt_obs[4].alive = true;
+    hunt_obs[4].damage = 45.0f; // Wounded!
+    const float ext_dist = get_weapon_profile(1040).effective_range * 1.48f;
+    hunt_obs[4].pos = {0.0f, 0.0f, -ext_dist};
+    BotSenseSnapshot hunt_sense{};
+    hunt_sense.underfoot = InkSample::Neutral;
+    hunt_sense.ahead_short = InkSample::Neutral;
+    hunt_sense.visible_enemy_slot = 4;
+    hunt_sense.primary_threat_slot = 4;
+    hunt_sense.threat_dist = ext_dist;
+    hunt_sense.has_direct_los = true;
+    TeamDirective mid_dir{};
+    mid_dir.role = TeamRole::MidSkirmisher;
+    mid_dir.focus_enemy_slot = 4;
+    mid_dir.objective_pos = {0.0f, 0.0f, -20.0f};
+    skirmisher.tick(hunt_obs, hunt_sense, mid_dir, nav, zero_pen, 1.0f / 60.0f, 150u);
+    REQUIRE(skirmisher.state() == BotState::EngageEnemy);
+
+    // 4. Bomb Rush throws free bombs even when tank ink is low (ink_norm = 0.10)
+    BotBrain rush_bot;
+    rush_bot.init(0, 0, 1040, Difficulty::Hard, 2u); // Splattershot = BurstBomb + BombRush
+    std::array<PlayerObservation, 8> rush_obs = hunt_obs;
+    rush_obs[0].ink_norm = 0.10f;
+    rush_obs[0].special_active = true;
+    rush_obs[4].pos = {0.0f, 0.0f, -10.0f};
+    BotSenseSnapshot rush_sense = hunt_sense;
+    rush_sense.threat_dist = 10.0f;
+    const auto rush_out = rush_bot.tick(rush_obs, rush_sense, mid_dir, nav, zero_pen, 1.0f / 60.0f, 120u);
+    REQUIRE(rush_out.sub);
+    REQUIRE(!rush_out.shoot);
+
+    // 5. Kraken active rushes straight at enemy and presses Jump to spin-slash close targets
+    BotBrain kraken_bot;
+    kraken_bot.init(1, 0, 2011, Difficulty::Hard, 3u); // Krak-On Splat Roller = Kraken
+    std::array<PlayerObservation, 8> kraken_obs = rush_obs;
+    kraken_obs[1] = kraken_obs[0];
+    kraken_obs[1].slot = 1;
+    kraken_obs[1].weapon_id = 2011;
+    kraken_obs[1].ink_norm = 0.90f;
+    kraken_obs[1].special_active = true;
+    kraken_obs[4].pos = {0.0f, 0.0f, -4.5f};
+    BotSenseSnapshot kraken_sense = rush_sense;
+    kraken_sense.underfoot = InkSample::Enemy;
+    kraken_sense.threat_dist = 4.5f;
+    const auto kraken_out = kraken_bot.tick(kraken_obs, kraken_sense, mid_dir, nav, zero_pen, 1.0f / 60.0f, 30u);
+    REQUIRE(!kraken_out.shoot);
+    REQUIRE(!kraken_out.squid);
+    REQUIRE(kraken_out.jump);
+    REQUIRE(kraken_out.move_dir.z < -0.5f);
+
+    // 6. Killer Wail triggers against tracked targets even WITHOUT direct LOS (pierces walls!)
+    BotBrain wail_bot;
+    wail_bot.init(2, 0, 1050, Difficulty::Hard, 4u); // .52 Gal = KillerWail
+    std::array<PlayerObservation, 8> wail_obs = rush_obs;
+    wail_obs[2] = wail_obs[0];
+    wail_obs[2].slot = 2;
+    wail_obs[2].weapon_id = 1050;
+    wail_obs[2].ink_norm = 0.90f;
+    wail_obs[2].special_active = false;
+    wail_obs[2].special_ready = true;
+    BotSenseSnapshot hidden_sense{};
+    hidden_sense.underfoot = InkSample::Neutral;
+    hidden_sense.last_known_enemy_slot = 4;
+    hidden_sense.last_known_enemy_pos = {0.0f, 0.0f, -18.0f};
+    hidden_sense.has_direct_los = false;
+    int wail_triggers = 0;
+    for (uint32_t f = 1u; f <= 100u; ++f) {
+        const auto wo = wail_bot.tick(wail_obs, hidden_sense, mid_dir, nav, zero_pen, 1.0f / 60.0f, f);
+        if (wo.special) {
+            ++wail_triggers;
+            wail_obs[2].special_ready = false;
+            wail_obs[2].special_active = true;
+            const auto fire_wo = wail_bot.tick(wail_obs, hidden_sense, mid_dir, nav, zero_pen, 1.0f / 60.0f, f + 1u);
+            REQUIRE(fire_wo.shoot);
+            break;
+        }
+    }
+    REQUIRE(wail_triggers == 1);
+
+    // 7. Burst Bomb triggers as enemy-ink retreat escape when hurt & trapped on enemy ink
+    BotBrain escape_bot;
+    escape_bot.init(3, 0, 1040, Difficulty::Hard, 5u);
+    std::array<PlayerObservation, 8> esc_obs{};
+    esc_obs[3].valid = true;
+    esc_obs[3].slot = 3;
+    esc_obs[3].team = 0;
+    esc_obs[3].alive = true;
+    esc_obs[3].weapon_id = 1040;
+    esc_obs[3].ink_norm = 0.65f;
+    esc_obs[3].damage = 65.0f; // RetreatHeal
+    BotSenseSnapshot enemy_foot{};
+    enemy_foot.underfoot = InkSample::Enemy;
+    int esc_sub_fires = 0;
+    for (uint32_t f = 1u; f <= 180u; ++f) {
+        const auto esc_out = escape_bot.tick(esc_obs, enemy_foot, mid_dir, nav, zero_pen, 1.0f / 60.0f, f);
+        esc_obs[3].pos = esc_obs[3].pos + esc_out.move_dir * 0.35f;
+        REQUIRE(escape_bot.state() == BotState::RetreatHeal);
+        if (esc_out.sub) {
+            REQUIRE(esc_out.aim_pitch < -0.40f);
+            ++esc_sub_fires;
+            break;
+        }
+    }
+    REQUIRE(esc_sub_fires == 1);
+}
+
+void test_kcl_navgrid_roles_wingman_and_combat() {
+    // 1. Synthetic KCL wall-maze NavGrid A* + string-pulling test
+    StageCollisionMesh wall_kcl;
+    wall_kcl.add_floor_quad({-60.0f, 0.0f, -60.0f}, {60.0f, 0.0f, 60.0f}, 0.0f, 0x0048u);
+    wall_kcl.add_box({-60.0f, 0.0f, -5.0f}, {36.0f, 20.0f, 5.0f}, 0x0008u);
+    wall_kcl.finalize_index();
+
+    StageNavigator wall_nav;
+    wall_nav.init_for_stage(1, BattleRule::TurfWar);
+    wall_nav.attach_collision_mesh(&wall_kcl);
+    REQUIRE(wall_nav.has_kcl_navgrid());
+    REQUIRE(wall_nav.kcl_nav_walkable_count() >= 500);
+
+    const std::vector<Vec3> path = wall_nav.find_kcl_path({0.0f, 0.0f, 30.0f}, {0.0f, 0.0f, -30.0f});
+    REQUIRE(path.size() >= 2u);
+    bool routed_around_right_door = false;
+    for (const Vec3& wp : path) {
+        if (wp.x > 36.0f) {
+            routed_around_right_door = true;
+        }
+    }
+    REQUIRE(routed_around_right_door);
+    for (size_t i = 0; i + 1u < path.size(); ++i) {
+        REQUIRE(wall_nav.is_kcl_segment_clear(path[i], path[i + 1u]));
+    }
+
+    // 2. Real stage KCL NavGrid check on Walleye Warehouse if assets are present
+    static constexpr const char* kWhCandidates[] = {
+        "../../Game/content/Model/Fld_Warehouse00.szs",
+        "../Game/content/Model/Fld_Warehouse00.szs",
+        "Game/content/Model/Fld_Warehouse00.szs",
+    };
+    for (const char* c : kWhCandidates) {
+        if (std::filesystem::exists(c)) {
+            StageCollisionMesh real_kcl;
+            REQUIRE(real_kcl.load_from_szs(c));
+            StageNavigator wh_nav;
+            wh_nav.init_for_stage(1, BattleRule::TurfWar);
+            wh_nav.calibrate_from_spawns({-8.5f, 143.9f, -863.0f}, {8.5f, 143.9f, 863.0f});
+            wh_nav.attach_collision_mesh(&real_kcl);
+            REQUIRE(wh_nav.has_kcl_navgrid());
+            REQUIRE(wh_nav.kcl_nav_walkable_count() >= 100);
+            const auto real_path = wh_nav.find_kcl_path({0.0f, 140.0f, -700.0f}, {0.0f, 140.0f, 700.0f});
+            REQUIRE(real_path.size() >= 2u);
+            break;
+        }
+    }
+
+    // 3. Role enforcement + Wingman + D-pad Rally in TeamDirector
+    StageNavigator nav;
+    nav.init_for_stage(0, BattleRule::TurfWar);
+    nav.calibrate_from_spawns({-80.0f, 0.0f, 0.0f}, {80.0f, 0.0f, 0.0f});
+
+    std::array<PlayerObservation, 8> obs{};
+    const int wids[4] = {1040, 1050, 2010, 4010}; // Human, .52 Gal, Splat Roller, Splat Charger
+    for (int s = 0; s < 4; ++s) {
+        obs[static_cast<size_t>(s)].valid = true;
+        obs[static_cast<size_t>(s)].slot = s;
+        obs[static_cast<size_t>(s)].team = 0;
+        obs[static_cast<size_t>(s)].alive = true;
+        obs[static_cast<size_t>(s)].weapon_id = wids[s];
+        obs[static_cast<size_t>(s)].ink_norm = 0.90f;
+        obs[static_cast<size_t>(s)].pos = (s == 0) ? Vec3{0.0f, 0.0f, 0.0f} : Vec3{-25.0f, 0.0f, 0.0f};
+        obs[static_cast<size_t>(s)].forward = {1.0f, 0.0f, 0.0f};
+    }
+
+    TeamDirector dir;
+    dir.update(0, BattleRule::TurfWar, Difficulty::Hard, 0.20f, obs, nav, 120u, nullptr, nullptr, nullptr, 0.0f,
+               true, false);
+    bool has_mid = false;
+    bool has_turf = false;
+    int wingman_cnt = 0;
+    for (int s = 1; s <= 3; ++s) {
+        const auto& d = dir.directive_for(s);
+        if (d.role == TeamRole::MidSkirmisher) has_mid = true;
+        if (d.role == TeamRole::TurfPainter) has_turf = true;
+        if (d.follow_ally_slot == 0 && !d.rally_to_ally) ++wingman_cnt;
+    }
+    REQUIRE(has_mid);
+    REQUIRE(has_turf);
+    REQUIRE(wingman_cnt == 1);
+
+    // D-pad Up rally assigns 2 teammates to follow Slot 0
+    dir.update(0, BattleRule::TurfWar, Difficulty::Hard, 0.20f, obs, nav, 140u, nullptr, nullptr, nullptr, 0.0f,
+               true, true);
+    int rally_cnt = 0;
+    for (int s = 1; s <= 3; ++s) {
+        const auto& d = dir.directive_for(s);
+        if (d.follow_ally_slot == 0 && d.rally_to_ally) ++rally_cnt;
+    }
+    REQUIRE(rally_cnt == 2);
+
+    // MidSkirmisher is NOT hijacked into PaintTurf even on Hard with unpainted ground nearby; TurfPainter IS
+    BotBrain mid_bot;
+    mid_bot.init(1, 0, 1050, Difficulty::Hard, 101u);
+    BotBrain turf_bot;
+    turf_bot.init(2, 0, 2010, Difficulty::Hard, 202u);
+
+    BotSenseSnapshot turf_sense{};
+    turf_sense.underfoot = InkSample::Neutral;
+    turf_sense.has_unpainted_target = true;
+    turf_sense.unpainted_target_dist = 5.0f;
+    turf_sense.unpainted_ink_target = {-20.0f, 0.0f, 0.0f};
+
+    TeamDirective mid_dir{};
+    mid_dir.role = TeamRole::MidSkirmisher;
+    mid_dir.objective_pos = {0.0f, 0.0f, 0.0f};
+    mid_bot.tick(obs, turf_sense, mid_dir, nav, {}, 1.0f / 60.0f, 200u, nullptr, 0.0f, 0.15f);
+    REQUIRE(mid_bot.state() != BotState::PaintTurf);
+
+    TeamDirective paint_dir{};
+    paint_dir.role = TeamRole::TurfPainter;
+    paint_dir.objective_pos = {-40.0f, 0.0f, 0.0f};
+    turf_bot.tick(obs, turf_sense, paint_dir, nav, {}, 1.0f / 60.0f, 200u, nullptr, 0.0f, 0.15f);
+    REQUIRE(turf_bot.state() == BotState::PaintTurf);
+
+    // 4. Aggression floor keeps bots engaging even if learned_aggression drifted low
+    obs[4].valid = true;
+    obs[4].slot = 4;
+    obs[4].team = 1;
+    obs[4].alive = true;
+    obs[4].weapon_id = 1040;
+    obs[4].pos = {-12.0f, 0.0f, 0.0f};
+    LearnedPlaystyleModel low_agg{};
+    low_agg.magic = 0x53504C4Du;
+    low_agg.version = 1u;
+    low_agg.total_samples = 500u;
+    low_agg.learned_aggression = 0.60f;
+    low_agg.learned_retreat_damage_thresh = 55.0f;
+    low_agg.learned_swim_rate = 0.50f;
+    low_agg.learned_paint_on_friendly_rate = 0.25f;
+
+    BotSenseSnapshot enemy_sense{};
+    enemy_sense.visible_enemy_slot = 4;
+    enemy_sense.threat_dist = get_weapon_profile(1050).effective_range * 1.12f;
+    enemy_sense.has_direct_los = true;
+    mid_bot.tick(obs, enemy_sense, mid_dir, nav, {}, 1.0f / 60.0f, 220u, &low_agg, 1.0f, 0.40f);
+    REQUIRE(mid_bot.state() == BotState::EngageEnemy);
+}
+
 void test_native_splatoon_ui_assets_if_present() {
     std::error_code ec;
     static constexpr const char* kPackCandidates[] = {
         "../Game/content/Pack/Layout.pack",
         "../../Game/content/Pack/Layout.pack",
         "Game/content/Pack/Layout.pack",
-        "c:/Users/sbenj/Desktop/Splatt/Game/content/Pack/Layout.pack",
     };
     std::string pack_path;
     for (const char* cand : kPackCandidates) {
@@ -1524,6 +2357,38 @@ void test_native_splatoon_ui_assets_if_present() {
     }
 }
 
+void test_builtin_bundled_model_and_restore() {
+    LearnedPlaystyleModel builtin{};
+    REQUIRE(load_builtin_learned_model(builtin));
+    REQUIRE(builtin.magic == 0x53504C4Du);
+    REQUIRE(builtin.version == 1u);
+    REQUIRE(builtin.total_samples >= 200u);
+    REQUIRE(builtin.stages_covered_mask != 0u);
+
+    std::error_code ec;
+    const auto tmp_dir = std::filesystem::temp_directory_path(ec) / "splatpc_builtin_model_test";
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    auto& imit = ImitationManager::instance();
+    imit.set_data_dir(tmp_dir.string());
+    REQUIRE(imit.using_builtin_model());
+    REQUIRE(imit.snapshot_model().total_samples == builtin.total_samples);
+    REQUIRE(imit.local_recorded_matches() == 0u);
+
+    // Restoring bundled AI works cleanly even after a custom model was present
+    LearnedPlaystyleModel custom = builtin;
+    custom.learned_aggression = 0.77f;
+    REQUIRE(imit.apply_selfplay_model(custom));
+    REQUIRE(!imit.using_builtin_model());
+    REQUIRE(imit.restore_builtin_model());
+    REQUIRE(imit.using_builtin_model());
+    REQUIRE(std::abs(imit.snapshot_model().learned_aggression - builtin.learned_aggression) < 1e-5f);
+
+    imit.reset_all_data();
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1545,6 +2410,14 @@ int main() {
     test_team_dispersion_and_full_map_exploration();
     test_human_demo_recording_and_imitation_training();
     test_shareable_demo_packs_merge_dedup_and_json_report();
+    test_selfplay_evolution_and_persistence();
+    test_merge_learned_models();
+    test_selfplay_env_rule_mapping();
+    test_continuous_overpaint_gate_and_selfplay_wasted_ink_penalty();
+    test_splatoon1_weapon_role_playbooks();
+    test_team_archetypes_and_splatoon1_kits();
+    test_kcl_navgrid_roles_wingman_and_combat();
+    test_builtin_bundled_model_and_restore();
     test_native_splatoon_ui_assets_if_present();
     std::printf("All AI behavior unit tests passed!\n");
     return 0;

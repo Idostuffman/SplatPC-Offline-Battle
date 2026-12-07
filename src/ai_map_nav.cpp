@@ -46,6 +46,9 @@ void StageNavigator::init_for_stage(int stage_id, BattleRule rule) {
     calibrated_ = false;
     kcl_ = nullptr;
     obstacle_grid_.fill(0);
+    kcl_nav_ready_ = false;
+    kcl_nav_walkable_count_ = 0;
+    kcl_nav_.fill(KclNavCell{});
 
     const auto& info = kOfficialStages[static_cast<size_t>(stage_id_)];
     const auto& tune = kStageTuning[static_cast<size_t>(stage_id_)];
@@ -332,8 +335,392 @@ void StageNavigator::rebuild_world_positions() {
     }
 }
 
+bool StageNavigator::world_to_kcl_nav_cell(const Vec3& pos, int& gx, int& gz) const {
+    if (!kcl_nav_ready_ || kcl_nav_cell_w_ <= 1e-4f || kcl_nav_cell_h_ <= 1e-4f) return false;
+    gx = static_cast<int>(std::floor((pos.x - kcl_nav_min_x_) / kcl_nav_cell_w_));
+    gz = static_cast<int>(std::floor((pos.z - kcl_nav_min_z_) / kcl_nav_cell_h_));
+    if (gx < 0 || gx >= kKclNavDim || gz < 0 || gz >= kKclNavDim) return false;
+    return true;
+}
+
+Vec3 StageNavigator::kcl_nav_cell_center(int gx, int gz) const {
+    const size_t idx = static_cast<size_t>(gz * kKclNavDim + gx);
+    return {
+        kcl_nav_min_x_ + (static_cast<float>(gx) + 0.5f) * kcl_nav_cell_w_,
+        kcl_nav_[idx].y,
+        kcl_nav_min_z_ + (static_cast<float>(gz) + 0.5f) * kcl_nav_cell_h_,
+    };
+}
+
+int StageNavigator::find_nearest_kcl_cell(const Vec3& pos, int max_radius) const {
+    if (!kcl_nav_ready_) return -1;
+    const int base_x =
+        std::clamp(static_cast<int>(std::floor((pos.x - kcl_nav_min_x_) / kcl_nav_cell_w_)), 0, kKclNavDim - 1);
+    const int base_z =
+        std::clamp(static_cast<int>(std::floor((pos.z - kcl_nav_min_z_) / kcl_nav_cell_h_)), 0, kKclNavDim - 1);
+
+    int best_idx = -1;
+    float best_score = std::numeric_limits<float>::max();
+    const int min_x = std::max(0, base_x - max_radius);
+    const int max_x = std::min(kKclNavDim - 1, base_x + max_radius);
+    const int min_z = std::max(0, base_z - max_radius);
+    const int max_z = std::min(kKclNavDim - 1, base_z + max_radius);
+    for (int gz = min_z; gz <= max_z; ++gz) {
+        for (int gx = min_x; gx <= max_x; ++gx) {
+            const int idx = gz * kKclNavDim + gx;
+            const auto& cell = kcl_nav_[static_cast<size_t>(idx)];
+            if (!cell.walkable || !cell.reachable) continue;
+            const Vec3 cp = kcl_nav_cell_center(gx, gz);
+            const float dx = cp.x - pos.x;
+            const float dz = cp.z - pos.z;
+            const float dy = cp.y - pos.y;
+            const float score = dx * dx + dz * dz + dy * dy * 2.5f;
+            if (score < best_score) {
+                best_score = score;
+                best_idx = idx;
+            }
+        }
+    }
+    if (best_idx >= 0) return best_idx;
+
+    // Fallback global scan in case the query is outside local max_radius
+    for (int gz = 0; gz < kKclNavDim; ++gz) {
+        for (int gx = 0; gx < kKclNavDim; ++gx) {
+            const int idx = gz * kKclNavDim + gx;
+            const auto& cell = kcl_nav_[static_cast<size_t>(idx)];
+            if (!cell.walkable || !cell.reachable) continue;
+            const Vec3 cp = kcl_nav_cell_center(gx, gz);
+            const float dx = cp.x - pos.x;
+            const float dz = cp.z - pos.z;
+            const float score = dx * dx + dz * dz;
+            if (score < best_score) {
+                best_score = score;
+                best_idx = idx;
+            }
+        }
+    }
+    return best_idx;
+}
+
+void StageNavigator::build_kcl_navgrid() {
+    kcl_nav_.fill(KclNavCell{});
+    kcl_nav_ready_ = false;
+    kcl_nav_walkable_count_ = 0;
+    if (!kcl_ || !kcl_->is_loaded()) return;
+
+    const Vec3 kbmin = kcl_->bounds_min();
+    const Vec3 kbmax = kcl_->bounds_max();
+    float min_x = kbmin.x;
+    float max_x = kbmax.x;
+    float min_z = kbmin.z;
+    float max_z = kbmax.z;
+    if (calibrated_) {
+        const float span = std::max(half_len_, half_width_) * ((stage_id_ == 2) ? 1.55f : 1.25f);
+        min_x = std::max(min_x, center_.x - span);
+        max_x = std::min(max_x, center_.x + span);
+        min_z = std::max(min_z, center_.z - span);
+        max_z = std::min(max_z, center_.z + span);
+    }
+    if ((max_x - min_x) < 20.0f) {
+        const float mx = 0.5f * (min_x + max_x);
+        min_x = mx - 10.0f;
+        max_x = mx + 10.0f;
+    }
+    if ((max_z - min_z) < 20.0f) {
+        const float mz = 0.5f * (min_z + max_z);
+        min_z = mz - 10.0f;
+        max_z = mz + 10.0f;
+    }
+
+    kcl_nav_min_x_ = min_x;
+    kcl_nav_min_z_ = min_z;
+    kcl_nav_cell_w_ = (max_x - min_x) / static_cast<float>(kKclNavDim);
+    kcl_nav_cell_h_ = (max_z - min_z) / static_cast<float>(kKclNavDim);
+
+    const float ws = std::max(1.0f, world_scale_);
+    const float probe_top = std::max(base_y_ + 180.0f, kbmax.y + 20.0f);
+    const float probe_drop = std::max(380.0f, (kbmax.y - kbmin.y) + 60.0f);
+    const float min_safe_y =
+        (ws > 2.0f) ? (abnormal_y_ * std::min(ws, 3.0f) + 4.0f) : (abnormal_y_ + 4.0f);
+
+    // Pass 1: Sample KCL floor elevation & walkability for all 48x48 cells
+    for (int gz = 0; gz < kKclNavDim; ++gz) {
+        const float wz = kcl_nav_min_z_ + (static_cast<float>(gz) + 0.5f) * kcl_nav_cell_h_;
+        for (int gx = 0; gx < kKclNavDim; ++gx) {
+            const float wx = kcl_nav_min_x_ + (static_cast<float>(gx) + 0.5f) * kcl_nav_cell_w_;
+            const KclFloorProbe fp = kcl_->probe_floor(wx, probe_top, wz, 20.0f, probe_drop);
+            if (!fp.has_walkable_floor || fp.is_water_or_void) continue;
+            if (fp.floor_y < min_safe_y) continue;
+            if (is_stage_water_keepout({wx, fp.floor_y, wz})) continue;
+            auto& c = kcl_nav_[static_cast<size_t>(gz * kKclNavDim + gx)];
+            c.walkable = true;
+            c.is_grate = fp.is_grate;
+            c.reachable = true;
+            c.y = fp.floor_y;
+        }
+    }
+
+    // Pass 2: Connect directed 8-neighbor edges blocked by walls, high ledges, or abyssal drops
+    constexpr int kDx[8] = {0, 1, 1, 1, 0, -1, -1, -1};
+    constexpr int kDz[8] = {-1, -1, 0, 1, 1, 1, 0, -1};
+    const float max_step_up = (ws > 2.5f) ? 26.0f : 3.2f;
+    const float max_drop_down = (ws > 2.5f) ? 140.0f : 16.0f;
+    const float chest_h = (ws > 2.5f) ? 13.0f : 1.4f;
+    const float shin_h = (ws > 2.5f) ? 6.5f : 0.7f;
+    const float flat_thresh = (ws > 2.5f) ? 10.0f : 1.2f;
+
+    for (int gz = 0; gz < kKclNavDim; ++gz) {
+        for (int gx = 0; gx < kKclNavDim; ++gx) {
+            auto& cell_a = kcl_nav_[static_cast<size_t>(gz * kKclNavDim + gx)];
+            if (!cell_a.walkable) continue;
+            const float ax = kcl_nav_min_x_ + (static_cast<float>(gx) + 0.5f) * kcl_nav_cell_w_;
+            const float az = kcl_nav_min_z_ + (static_cast<float>(gz) + 0.5f) * kcl_nav_cell_h_;
+
+            for (int d = 0; d < 8; ++d) {
+                const int nx = gx + kDx[d];
+                const int nz = gz + kDz[d];
+                if (nx < 0 || nx >= kKclNavDim || nz < 0 || nz >= kKclNavDim) continue;
+                const auto& cell_b = kcl_nav_[static_cast<size_t>(nz * kKclNavDim + nx)];
+                if (!cell_b.walkable) continue;
+
+                const float dy = cell_b.y - cell_a.y;
+                if (dy > max_step_up || dy < -max_drop_down) continue;
+
+                // Prevent diagonal corner-cutting across wall corners or missing cardinal steps
+                if (kDx[d] != 0 && kDz[d] != 0) {
+                    const auto& c_x = kcl_nav_[static_cast<size_t>(gz * kKclNavDim + nx)];
+                    const auto& c_z = kcl_nav_[static_cast<size_t>(nz * kKclNavDim + gx)];
+                    if (!c_x.walkable || !c_z.walkable) continue;
+                    if ((c_x.y - cell_a.y) > max_step_up || (c_z.y - cell_a.y) > max_step_up) continue;
+                }
+
+                const float bx = kcl_nav_min_x_ + (static_cast<float>(nx) + 0.5f) * kcl_nav_cell_w_;
+                const float bz = kcl_nav_min_z_ + (static_cast<float>(nz) + 0.5f) * kcl_nav_cell_h_;
+                const float ray_y_hi = std::max(cell_a.y, cell_b.y) + chest_h;
+                if (kcl_->raycast_solid({ax, ray_y_hi, az}, {bx, ray_y_hi, bz}, nullptr, true)) {
+                    continue;
+                }
+                if (std::abs(dy) < flat_thresh) {
+                    const float ray_y_lo = std::max(cell_a.y, cell_b.y) + shin_h;
+                    if (kcl_->raycast_solid({ax, ray_y_lo, az}, {bx, ray_y_lo, bz}, nullptr, true)) {
+                        continue;
+                    }
+                }
+                cell_a.adj_mask |= static_cast<uint8_t>(1u << d);
+            }
+        }
+    }
+
+    // Pass 3: Spawn-seeded BFS to prune disconnected decorative roofs / out-of-bounds geometry
+    kcl_nav_ready_ = true;
+    if (calibrated_ && nodes_.size() > 18u) {
+        std::array<bool, kKclNavDim * kKclNavDim> visited{};
+        std::queue<int> bfs;
+        auto seed_spawn = [&](const Vec3& sp) {
+            int sx = 0, sz = 0;
+            if (!world_to_kcl_nav_cell(sp, sx, sz)) return;
+            const int s_idx = find_nearest_kcl_cell(sp, 6);
+            if (s_idx >= 0 && !visited[static_cast<size_t>(s_idx)]) {
+                visited[static_cast<size_t>(s_idx)] = true;
+                bfs.push(s_idx);
+            }
+        };
+        seed_spawn(nodes_[0].pos);
+        seed_spawn(nodes_[18].pos);
+
+        int reached = 0;
+        while (!bfs.empty()) {
+            const int cur = bfs.front();
+            bfs.pop();
+            ++reached;
+            const int cx = cur % kKclNavDim;
+            const int cz = cur / kKclNavDim;
+            const uint8_t mask = kcl_nav_[static_cast<size_t>(cur)].adj_mask;
+            for (int d = 0; d < 8; ++d) {
+                if ((mask & static_cast<uint8_t>(1u << d)) == 0u) continue;
+                const int nx = cx + kDx[d];
+                const int nz = cz + kDz[d];
+                const int nidx = nz * kKclNavDim + nx;
+                if (!visited[static_cast<size_t>(nidx)]) {
+                    visited[static_cast<size_t>(nidx)] = true;
+                    bfs.push(nidx);
+                }
+            }
+        }
+        if (reached >= 24) {
+            for (size_t i = 0; i < kcl_nav_.size(); ++i) {
+                kcl_nav_[i].reachable = kcl_nav_[i].walkable && visited[i];
+            }
+        }
+    }
+
+    int count = 0;
+    for (const auto& c : kcl_nav_) {
+        if (c.walkable && c.reachable) ++count;
+    }
+    kcl_nav_walkable_count_ = count;
+    kcl_nav_ready_ = (count >= 16);
+}
+
+bool StageNavigator::is_kcl_segment_clear(const Vec3& a, const Vec3& b) const {
+    if (!kcl_ || !kcl_->is_loaded()) return true;
+    const float ws = std::max(1.0f, world_scale_);
+    const float max_step_up = (ws > 2.5f) ? 26.0f : 3.2f;
+    const float max_drop_down = (ws > 2.5f) ? 140.0f : 16.0f;
+    if ((b.y - a.y) > max_step_up || (b.y - a.y) < -max_drop_down) return false;
+
+    const float chest_h = (ws > 2.5f) ? 13.0f : 1.4f;
+    const float shin_h = (ws > 2.5f) ? 6.5f : 0.7f;
+    const float hi_y = std::max(a.y, b.y) + chest_h;
+    if (kcl_->raycast_solid({a.x, hi_y, a.z}, {b.x, hi_y, b.z}, nullptr, true)) {
+        return false;
+    }
+    if (std::abs(b.y - a.y) < (ws > 2.5f ? 10.0f : 1.2f)) {
+        const float lo_y = std::max(a.y, b.y) + shin_h;
+        if (kcl_->raycast_solid({a.x, lo_y, a.z}, {b.x, lo_y, b.z}, nullptr, true)) {
+            return false;
+        }
+    }
+
+    const float dist = a.dist_xz(b);
+    const int steps = std::clamp(static_cast<int>(std::ceil(dist / std::max(6.0f, kcl_nav_cell_w_ * 0.75f))), 2, 8);
+    float prev_y = a.y;
+    for (int i = 1; i < steps; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(steps);
+        const Vec3 m = lerp(a, b, t);
+        const KclFloorProbe fp = kcl_->probe_floor(m.x, prev_y + max_step_up, m.z, 6.0f, max_drop_down);
+        if (!fp.has_walkable_floor || fp.is_water_or_void) return false;
+        if ((fp.floor_y - prev_y) > max_step_up || (prev_y - fp.floor_y) > max_drop_down) return false;
+        prev_y = fp.floor_y;
+    }
+    return true;
+}
+
+std::vector<Vec3> StageNavigator::find_kcl_path(const Vec3& start_pos, const Vec3& goal_pos, const Vec3* avoid_pos,
+                                                float avoid_radius) const {
+    if (!has_kcl_navgrid()) return {goal_pos};
+
+    const int start_idx = find_nearest_kcl_cell(start_pos, 6);
+    const int goal_idx = find_nearest_kcl_cell(goal_pos, 8);
+    if (start_idx < 0 || goal_idx < 0) return {goal_pos};
+    if (start_idx == goal_idx) {
+        return {kcl_nav_cell_center(goal_idx % kKclNavDim, goal_idx / kKclNavDim), goal_pos};
+    }
+
+    constexpr int kDx[8] = {0, 1, 1, 1, 0, -1, -1, -1};
+    constexpr int kDz[8] = {-1, -1, 0, 1, 1, 1, 0, -1};
+    constexpr int kTotal = kKclNavDim * kKclNavDim;
+
+    std::array<float, kTotal> g_score;
+    std::array<int, kTotal> came_from;
+    std::array<bool, kTotal> closed{};
+    g_score.fill(std::numeric_limits<float>::max());
+    came_from.fill(-1);
+
+    struct QItem {
+        float f;
+        int idx;
+        bool operator>(const QItem& o) const { return f > o.f; }
+    };
+    std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem>> open;
+
+    const Vec3 goal_center = kcl_nav_cell_center(goal_idx % kKclNavDim, goal_idx / kKclNavDim);
+    const float cell_diag = std::hypot(kcl_nav_cell_w_, kcl_nav_cell_h_);
+
+    g_score[static_cast<size_t>(start_idx)] = 0.0f;
+    const Vec3 start_center = kcl_nav_cell_center(start_idx % kKclNavDim, start_idx / kKclNavDim);
+    open.push({start_center.dist_xz(goal_center), start_idx});
+
+    int closest_idx = start_idx;
+    float closest_d = start_center.dist_xz(goal_center);
+    bool found_goal = false;
+
+    while (!open.empty()) {
+        const int cur = open.top().idx;
+        open.pop();
+        if (cur == goal_idx) {
+            found_goal = true;
+            break;
+        }
+        if (closed[static_cast<size_t>(cur)]) continue;
+        closed[static_cast<size_t>(cur)] = true;
+
+        const int cx = cur % kKclNavDim;
+        const int cz = cur / kKclNavDim;
+        const Vec3 cur_p = kcl_nav_cell_center(cx, cz);
+        const float d_goal = cur_p.dist_xz(goal_center);
+        if (d_goal < closest_d) {
+            closest_d = d_goal;
+            closest_idx = cur;
+        }
+
+        const uint8_t mask = kcl_nav_[static_cast<size_t>(cur)].adj_mask;
+        for (int d = 0; d < 8; ++d) {
+            if ((mask & static_cast<uint8_t>(1u << d)) == 0u) continue;
+            const int nx = cx + kDx[d];
+            const int nz = cz + kDz[d];
+            const int nidx = nz * kKclNavDim + nx;
+            if (closed[static_cast<size_t>(nidx)]) continue;
+
+            const auto& nc = kcl_nav_[static_cast<size_t>(nidx)];
+            const Vec3 next_p = kcl_nav_cell_center(nx, nz);
+            const float base_len = (kDx[d] != 0 && kDz[d] != 0) ? cell_diag : ((kDx[d] != 0) ? kcl_nav_cell_w_ : kcl_nav_cell_h_);
+            float step_cost = base_len * (nc.is_grate ? 1.30f : 1.0f);
+            if (next_p.y > cur_p.y + 1.0f) step_cost *= 1.15f;
+            step_cost += obstacle_penalty(next_p) * base_len * 2.5f;
+            if (avoid_pos && avoid_radius > 1.0f && next_p.dist_xz(*avoid_pos) < avoid_radius) {
+                step_cost += base_len * 4.5f;
+            }
+
+            const float tg = g_score[static_cast<size_t>(cur)] + step_cost;
+            if (tg < g_score[static_cast<size_t>(nidx)]) {
+                g_score[static_cast<size_t>(nidx)] = tg;
+                came_from[static_cast<size_t>(nidx)] = cur;
+                open.push({tg + next_p.dist_xz(goal_center), nidx});
+            }
+        }
+    }
+
+    const int end_cell = found_goal ? goal_idx : closest_idx;
+    std::vector<Vec3> raw_pts;
+    for (int c = end_cell; c != -1; c = came_from[static_cast<size_t>(c)]) {
+        raw_pts.push_back(kcl_nav_cell_center(c % kKclNavDim, c / kKclNavDim));
+        if (c == start_idx) break;
+    }
+    std::reverse(raw_pts.begin(), raw_pts.end());
+    if (raw_pts.empty()) return {goal_pos};
+
+    // String-pull greedy smoothing through KCL-clear line segments
+    std::vector<Vec3> smooth;
+    smooth.reserve(raw_pts.size() + 1u);
+    smooth.push_back(raw_pts.front());
+    size_t anchor = 0;
+    while (anchor + 1u < raw_pts.size()) {
+        size_t best = anchor + 1u;
+        for (size_t cand = raw_pts.size() - 1u; cand > anchor + 1u; --cand) {
+            if (is_kcl_segment_clear(raw_pts[anchor], raw_pts[cand])) {
+                best = cand;
+                break;
+            }
+        }
+        smooth.push_back(raw_pts[best]);
+        anchor = best;
+    }
+
+    if (found_goal && is_kcl_segment_clear(smooth.back(), goal_pos)) {
+        if (smooth.back().dist_xz(goal_pos) > 1.0f) {
+            smooth.push_back(goal_pos);
+        } else {
+            smooth.back() = goal_pos;
+        }
+    }
+    return smooth;
+}
+
 void StageNavigator::snap_nodes_and_edges_to_kcl() {
     if (!kcl_ || !kcl_->is_loaded() || nodes_.empty()) return;
+
+    build_kcl_navgrid();
 
     const float ws = std::max(1.0f, world_scale_);
     const float probe_ref = base_y_ + 160.0f;
@@ -345,32 +732,46 @@ void StageNavigator::snap_nodes_and_edges_to_kcl() {
         if (fp.has_walkable_floor && !fp.is_water_or_void) {
             nn.pos.y = fp.floor_y;
             nn.elevation = fp.floor_y - base_y_;
-            continue;
+        } else {
+            // If a template node fell slightly over water/void, nudge toward center or perpendicular lane onto solid ground
+            const Vec3 to_mid = (center_ - nn.pos).normalized_xz();
+            const Vec3 perp{-to_mid.z, 0.0f, to_mid.x};
+            const Vec3 dirs[4] = {to_mid, perp, perp * -1.0f, forward_dir_};
+            bool snapped = false;
+            for (float step = 2.0f * ws; step <= 6.5f * ws && !snapped; step += 2.0f * ws) {
+                for (const Vec3& d : dirs) {
+                    const Vec3 cand = nn.pos + d * step;
+                    const KclFloorProbe cfp =
+                        kcl_->probe_floor(cand.x, std::max(probe_ref, nn.pos.y + 80.0f), cand.z, 120.0f, 320.0f);
+                    if (cfp.has_walkable_floor && !cfp.is_water_or_void) {
+                        nn.pos = {cand.x, cfp.floor_y, cand.z};
+                        nn.elevation = cfp.floor_y - base_y_;
+                        snapped = true;
+                        break;
+                    }
+                }
+            }
+            if (!snapped && i >= 19u) {
+                nn.tactical_value = -10.0f;
+            }
         }
 
-        // If a template node fell slightly over water/void, nudge toward center or perpendicular lane onto solid ground
-        const Vec3 to_mid = (center_ - nn.pos).normalized_xz();
-        const Vec3 perp{-to_mid.z, 0.0f, to_mid.x};
-        const Vec3 dirs[4] = {to_mid, perp, perp * -1.0f, forward_dir_};
-        bool snapped = false;
-        for (float step = 2.0f * ws; step <= 6.5f * ws && !snapped; step += 2.0f * ws) {
-            for (const Vec3& d : dirs) {
-                const Vec3 cand = nn.pos + d * step;
-                const KclFloorProbe cfp =
-                    kcl_->probe_floor(cand.x, std::max(probe_ref, nn.pos.y + 80.0f), cand.z, 120.0f, 320.0f);
-                if (cfp.has_walkable_floor && !cfp.is_water_or_void) {
-                    nn.pos = {cand.x, cfp.floor_y, cand.z};
-                    nn.elevation = cfp.floor_y - base_y_;
-                    snapped = true;
-                    break;
+        if (kcl_nav_ready_ && nn.tactical_value >= 0.0f) {
+            int gx = 0, gz = 0;
+            const bool in_grid = world_to_kcl_nav_cell(nn.pos, gx, gz);
+            const bool cell_ok = in_grid && kcl_nav_[static_cast<size_t>(gz * kKclNavDim + gx)].walkable &&
+                                 kcl_nav_[static_cast<size_t>(gz * kKclNavDim + gx)].reachable;
+            if (!cell_ok) {
+                const int near_cell = find_nearest_kcl_cell(nn.pos, 8);
+                if (near_cell >= 0) {
+                    nn.pos = kcl_nav_cell_center(near_cell % kKclNavDim, near_cell / kKclNavDim);
+                    nn.elevation = nn.pos.y - base_y_;
                 }
             }
         }
-        if (!snapped && i >= 19u) {
-            nn.tactical_value = -10.0f;
-        }
     }
 
+    const float chest_h = (ws > 2.5f) ? 13.0f : 1.4f;
     for (auto& e : edges_) {
         const Vec3& pa = nodes_[static_cast<size_t>(e.a)].pos;
         const Vec3& pb = nodes_[static_cast<size_t>(e.b)].pos;
@@ -389,6 +790,10 @@ void StageNavigator::snap_nodes_and_edges_to_kcl() {
         if (bad_samples > 0) {
             e.crosses_hazard = true;
             e.kcl_cost_mult = 1.0f + static_cast<float>(bad_samples) * 1.4f;
+        }
+        const float ray_y = std::max(pa.y, pb.y) + chest_h;
+        if (kcl_->raycast_solid({pa.x, ray_y, pa.z}, {pb.x, ray_y, pb.z}, nullptr, true)) {
+            e.kcl_cost_mult += 4.5f;
         }
     }
 }
@@ -508,32 +913,54 @@ int StageNavigator::pick_goal_node(TeamRole role, int team, int preferred_lane, 
         float utility = n.tactical_value;
 
         switch (role) {
-        case TeamRole::TurfPainter:
-            // Spread across uninked home wings early, then sweep mid & enemy side pockets
-            if (match_progress < 0.25f) {
-                utility += (rel_u < -0.10f) ? 2.6f : 0.6f;
+        case TeamRole::TurfPainter: {
+            // Early game: thoroughly ink home base & side wings; mid/late game: rotate forward to defend mid
+            const bool early_base_phase =
+                (rule_ == BattleRule::TurfWar && match_progress < 0.35f) ||
+                (rule_ != BattleRule::TurfWar && match_progress < 0.22f);
+            if (early_base_phase) {
+                utility += (n.kind == NavNodeKind::HomeTurf || rel_u < -0.10f) ? 5.0f : 0.2f;
             } else {
-                utility += (std::abs(rel_u) < 0.55f) ? 2.0f : (rel_u > 0.25f ? 2.2f : 1.1f);
+                if (n.kind == NavNodeKind::MidControl || n.kind == NavNodeKind::Objective ||
+                    std::abs(rel_u) <= 0.35f) {
+                    utility += 4.2f;
+                } else if (match_progress > 0.65f && rel_u > 0.25f) {
+                    utility += 2.6f;
+                } else {
+                    utility += 0.8f;
+                }
             }
             if (rule_ == BattleRule::TurfWar) utility += profile.turf_priority * 1.1f;
             break;
+        }
 
         case TeamRole::MidSkirmisher:
-            utility += (std::abs(rel_u) < 0.45f) ? 2.8f : 1.0f;
-            if (n.kind == NavNodeKind::Objective || n.kind == NavNodeKind::MidControl) utility += 1.2f;
-            if (rule_ != BattleRule::TurfWar && n.kind == NavNodeKind::Objective) utility += 2.2f;
+            // Mid Slayer: push directly into the center & enemy mid to win fights and hold mid
+            if (rel_u >= -0.12f && rel_u <= 0.55f) {
+                utility += 4.6f;
+            } else if (rel_u < -0.35f) {
+                utility -= 3.0f;
+            } else {
+                utility += 1.2f;
+            }
+            if (n.kind == NavNodeKind::Objective || n.kind == NavNodeKind::MidControl) utility += 2.0f;
+            if (rule_ != BattleRule::TurfWar && n.kind == NavNodeKind::Objective) utility += 2.4f;
             break;
 
         case TeamRole::Flanker:
-            if (n.kind == NavNodeKind::FlankLeft || n.kind == NavNodeKind::FlankRight) utility += 3.2f;
-            if (rel_u > 0.10f && rel_u <= 0.78f) utility += 2.0f * (0.4f + profile.swim_usage_rate);
+            if (n.kind == NavNodeKind::FlankLeft || n.kind == NavNodeKind::FlankRight) utility += 4.0f;
+            if (rel_u > 0.05f && rel_u <= 0.78f) {
+                utility += 2.8f + 1.4f * (0.4f + profile.swim_usage_rate);
+            } else if (rel_u < -0.25f) {
+                utility -= 2.5f;
+            }
             break;
 
         case TeamRole::ObjectiveAnchor:
-            if (n.kind == NavNodeKind::HighPerch && rel_u <= 0.1f) {
-                utility += 3.2f;
+            if (n.kind == NavNodeKind::HighPerch && rel_u <= 0.15f) {
+                utility += 3.6f;
             } else if (n.kind == NavNodeKind::Objective) {
-                utility += (rule_ == BattleRule::TurfWar) ? 1.5f : 3.8f;
+                utility += (rule_ == BattleRule::TurfWar) ? 1.8f : 3.8f;
             }
             break;
         }

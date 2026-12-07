@@ -12,11 +12,14 @@ using namespace offline_battle;
 using namespace offline_battle::ai;
 
 void print_usage() {
-    std::printf("Offline Battle AI Dataset Tool\n"
-                "Usage:\n"
-                "  offline_battle_ai_tool inspect <demo_or_dir...> [--json <report.json>]\n"
-                "  offline_battle_ai_tool merge   <demo_or_dir...> -o <out.splatdemo> [--json <report.json>]\n"
-                "  offline_battle_ai_tool train   <demo_or_dir...> -o <out_learned.bin> [--json <report.json>]\n");
+    std::printf(
+        "Offline Battle AI Dataset Tool\n"
+        "Usage:\n"
+        "  offline_battle_ai_tool inspect      <demo_or_dir...> [--json <report.json>]\n"
+        "  offline_battle_ai_tool merge        <demo_or_dir...> -o <out.splatdemo> [--json <report.json>]\n"
+        "  offline_battle_ai_tool train        <demo_or_dir...> -o <out_learned.bin> [--json <report.json>]\n"
+        "  offline_battle_ai_tool merge-models <model1.bin> [model2.bin ...] -o <out_learned.bin> "
+        "[--base <base_learned.bin>] [--es-batch]\n");
 }
 
 void print_model_report(const DemoCollectionStats* stats, const LearnedPlaystyleModel& model,
@@ -79,6 +82,8 @@ int main(int argc, char** argv) {
     std::vector<std::string> inputs;
     std::string out_path;
     std::string json_path;
+    std::string base_model_path;
+    bool es_batch_scale = false;
 
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -86,6 +91,10 @@ int main(int argc, char** argv) {
             out_path = argv[++i];
         } else if (arg == "--json" && i + 1 < argc) {
             json_path = argv[++i];
+        } else if (arg == "--base" && i + 1 < argc) {
+            base_model_path = argv[++i];
+        } else if (arg == "--es-batch") {
+            es_batch_scale = true;
         } else {
             inputs.push_back(arg);
         }
@@ -94,6 +103,44 @@ int main(int argc, char** argv) {
     if (inputs.empty()) {
         print_usage();
         return 1;
+    }
+
+    if (cmd == "merge-models") {
+        if (out_path.empty()) {
+            std::fprintf(stderr, "Error: 'merge-models' requires -o <out_learned.bin>\n");
+            return 1;
+        }
+        std::vector<LearnedPlaystyleModel> models;
+        models.reserve(inputs.size());
+        for (const auto& p : inputs) {
+            LearnedPlaystyleModel m{};
+            if (!read_learned_model_file(p, m)) {
+                std::fprintf(stderr, "Error: failed to read model '%s'\n", p.c_str());
+                return 2;
+            }
+            models.push_back(m);
+        }
+        LearnedPlaystyleModel base_model{};
+        bool has_base = false;
+        if (!base_model_path.empty()) {
+            if (!read_learned_model_file(base_model_path, base_model)) {
+                std::fprintf(stderr, "Error: failed to read base model '%s'\n", base_model_path.c_str());
+                return 2;
+            }
+            has_base = true;
+        }
+        LearnedPlaystyleModel merged{};
+        if (!merge_learned_models(models, has_base ? &base_model : nullptr, merged, es_batch_scale)) {
+            std::fprintf(stderr, "Error: failed to merge models.\n");
+            return 3;
+        }
+        if (!write_learned_model_file(out_path, merged)) {
+            std::fprintf(stderr, "Error: failed to write %s\n", out_path.c_str());
+            return 3;
+        }
+        print_model_report(nullptr, merged, nullptr);
+        std::printf("\nWrote merged model: %s (%zu inputs)\n", out_path.c_str(), models.size());
+        return 0;
     }
 
     // Allow `inspect path/to/offline_battle_learned.bin` as a single trained-model inspection

@@ -5,6 +5,7 @@
 #include "ai_imitation.h"
 #include "ai_map_nav.h"
 #include "ai_perception.h"
+#include "ai_selfplay.h"
 #include "ai_stage_kcl.h"
 #include "ai_weapons.h"
 #include "gambit_addrs.h"
@@ -47,6 +48,10 @@ ai::RankedObjectiveState s_ranked_obj{};
 ai::LearnedPlaystyleModel s_learned_cache{};
 std::atomic<uint32_t> s_floor_ink_hits{0u};
 std::atomic<uint32_t> s_expected_active_slots{addr::kPlayerSlotCount};
+std::atomic<bool> s_vs_gameplay_live{false};
+std::atomic<bool> s_vs_match_finished{false};
+std::atomic<uint32_t> s_human_rally_until_frame{0u};
+std::atomic<uint32_t> s_match_frames_atomic{0u};
 
 bool s_ai_session_initialized = false;
 bool s_spawns_calibrated = false;
@@ -55,6 +60,9 @@ bool s_has_bravo_spawn = false;
 bool s_timer_applied = false;
 bool s_quit_scene_sent = false;
 bool s_demo_flushed = false;
+bool s_selfplay_flushed = false;
+uint32_t s_logged_vs_phase = 0u;
+std::array<bool, 8> s_selfplay_shooting{};
 ai::Vec3 s_alpha_spawn{};
 ai::Vec3 s_bravo_spawn{};
 uint32_t s_match_frames = 0;
@@ -221,6 +229,7 @@ void reset_match_ai_state(const uint8_t* mem) {
     s_prev_special_active.fill(false);
     s_prev_sub_pressed.fill(0u);
     s_logged_human_btns.fill(false);
+    s_selfplay_shooting.fill(false);
     s_ranked_obj = ai::RankedObjectiveState{};
     s_ranked_obj.rule = cfg.rule;
     s_floor_ink_hits.store(0u, std::memory_order_relaxed);
@@ -236,11 +245,22 @@ void reset_match_ai_state(const uint8_t* mem) {
     s_timer_applied = false;
     s_quit_scene_sent = false;
     s_demo_flushed = false;
+    s_selfplay_flushed = false;
+    s_logged_vs_phase = 0u;
+    s_vs_gameplay_live.store(false, std::memory_order_relaxed);
+    s_vs_match_finished.store(false, std::memory_order_relaxed);
+    s_human_rally_until_frame.store(0u, std::memory_order_relaxed);
+    s_match_frames_atomic.store(0u, std::memory_order_relaxed);
     s_match_frames = 0;
     s_test_quit_frame = read_test_quit_frame_env();
     s_ai_session_initialized = true;
-    ai::ImitationManager::instance().begin_match(stage_id, ModConfigManager::instance().get_config().rule);
-    s_learned_cache = ai::ImitationManager::instance().snapshot_model();
+    if (ai::SelfPlayTrainer::instance().enabled()) {
+        ai::SelfPlayTrainer::instance().begin_match(stage_id, cfg.rule);
+        s_learned_cache = ai::SelfPlayTrainer::instance().champion_snapshot();
+    } else {
+        ai::ImitationManager::instance().begin_match(stage_id, cfg.rule);
+        s_learned_cache = ai::ImitationManager::instance().snapshot_model();
+    }
 
     if (guest::mem_ok(mem, ginfo, 0x260u)) {
         const uint32_t p0 = read_player_info_slot(mem, ginfo, 0u);
@@ -322,15 +342,15 @@ void write_virtual_input(uint8_t* mem, uint32_t player, const ai::Vec3& my_pos, 
 
 void configure_bot_player_flags(uint8_t* mem, uint32_t player, uint32_t slot) {
     if (!guest::mem_ok(mem, player, 0x8E0u)) return;
-    if (slot == 0u) {
+    if (slot == 0u && !ai::SelfPlayTrainer::instance().enabled()) {
         // Human Slot 0: hardware controller + behind camera (Player+0x7B0 = 0)
         guest::write32(mem, player + addr::kPlayerNetCtrlOff, 0u);
         guest::write32(mem, player + addr::kPlayerCtrlTypeOff, 0u);
         guest::write8(mem, player + addr::kPlayerInputSelOff, 0u);
     } else if (slot < 8u) {
-        // AI Bots: non-primary local players driven by PlayerVirtualInput (Player+0x7B0 = 1)
+        // AI Bots (and Slot 0 during self-play): driven by PlayerVirtualInput (Player+0x7B0 = 1)
         guest::write32(mem, player + addr::kPlayerNetCtrlOff, 0u);
-        guest::write32(mem, player + addr::kPlayerCtrlTypeOff, 1u);
+        guest::write32(mem, player + addr::kPlayerCtrlTypeOff, (slot == 0u) ? 0u : 1u);
         guest::write8(mem, player + addr::kPlayerInputSelOff, 1u);
     }
 }
@@ -343,10 +363,13 @@ SPLAT_DEFINE_GUEST_HOOK(PlayerSetCtrlTypeHook)
 SPLAT_DEFINE_GUEST_HOOK(PlayerBindNameHook)
 SPLAT_DEFINE_GUEST_HOOK(PlayerCalcHook)
 SPLAT_DEFINE_GUEST_HOOK(SeqVsExchangeClockHook)
+SPLAT_DEFINE_GUEST_HOOK(SeqVsStartDemoCalcHook)
 SPLAT_DEFINE_GUEST_HOOK(SeqVsInGameCalcHook)
 SPLAT_DEFINE_GUEST_HOOK(SeqVsLastMinCalcHook)
+SPLAT_DEFINE_GUEST_HOOK(SeqVsWaitFinishHook)
 SPLAT_DEFINE_GUEST_HOOK(SeqVsResultCalcHook)
 SPLAT_DEFINE_GUEST_HOOK(SeqVsExitHook)
+SPLAT_DEFINE_GUEST_HOOK(HumanVpadCaptureHook)
 
 MatchSummarySnapshot build_summary_locked(bool ended_early) {
     auto& mgr = ModConfigManager::instance();
@@ -364,6 +387,21 @@ MatchSummarySnapshot build_summary_locked(bool ended_early) {
 }
 
 void flush_recorded_demos_once() {
+    auto& sp = ai::SelfPlayTrainer::instance();
+    if (sp.enabled()) {
+        uint32_t frames = 0u;
+        {
+            std::lock_guard lock(s_ai_mutex);
+            if (s_selfplay_flushed || !s_ai_session_initialized) return;
+            s_selfplay_flushed = true;
+            frames = s_match_frames;
+        }
+        const bool reached_target = sp.finish_match(frames);
+        if (reached_target && guest::g_host && guest::g_host->request_quit) {
+            guest::g_host->request_quit();
+        }
+        return;
+    }
     const auto cfg = ModConfigManager::instance().get_config();
     if (!cfg.record_human_gameplay) return;
     {
@@ -372,18 +410,11 @@ void flush_recorded_demos_once() {
         s_demo_flushed = true;
     }
     const uint32_t captured = ai::ImitationManager::instance().current_match_samples();
-    if (captured >= 30u && ai::ImitationManager::instance().finish_match_and_train(true)) {
-        const auto lm = ai::ImitationManager::instance().snapshot_model();
-        {
-            std::lock_guard lock(s_ai_mutex);
-            s_learned_cache = lm;
-        }
+    // Save recorded match to human_demos.bin for sharing without overwriting the bundled 900-match AI model.
+    if (captured >= 30u && ai::ImitationManager::instance().finish_match_and_train(false)) {
         if (ModConfigManager::instance().telemetry_log_enabled()) {
-            std::fprintf(stderr,
-                         "[offline_battle] Recorded %u human frames (total=%u, matches=%u) -> trained MLP acc=%.1f%% "
-                         "loss=%.4f swim=%.2f\n",
-                         captured, lm.total_samples, lm.matches_recorded, lm.train_accuracy * 100.0f, lm.train_loss,
-                         lm.learned_swim_rate);
+            std::fprintf(stderr, "[offline_battle] Recorded %u human frames -> saved for sharing (total=%u matches)\n",
+                         captured, ai::ImitationManager::instance().local_recorded_matches());
             std::fflush(stderr);
         }
     }
@@ -435,6 +466,10 @@ bool trigger_return_to_lobby_scene(CPUState* cpu, bool ended_early) {
 
     mgr.set_match_active(false);
     mgr.set_pending_offline_launch(false);
+    s_vs_gameplay_live.store(false, std::memory_order_relaxed);
+    s_vs_match_finished.store(false, std::memory_order_relaxed);
+    s_human_rally_until_frame.store(0u, std::memory_order_relaxed);
+    s_match_frames_atomic.store(0u, std::memory_order_relaxed);
     {
         std::lock_guard lock(s_ai_mutex);
         s_ai_session_initialized = false;
@@ -476,7 +511,8 @@ void PlayerMgrCreateHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
 
 void PlayerMgrLoadHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
     auto& mgr = ModConfigManager::instance();
-    if (mgr.is_pending_offline_launch() && cpu && cpu->mem) {
+    const bool was_pending = mgr.is_pending_offline_launch();
+    if (was_pending && cpu && cpu->mem) {
         force_offline_enl(cpu->mem);
         mgr.set_can_start_here(false);
         mgr.set_match_active(true);
@@ -484,11 +520,25 @@ void PlayerMgrLoadHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
         std::lock_guard lock(s_ai_mutex);
         reset_match_ai_state(cpu->mem);
     }
+    if (was_pending && mgr.telemetry_log_enabled()) {
+        std::fprintf(stderr, "[offline_battle] PlayerMgrLoadHook enter\n");
+        std::fflush(stderr);
+    }
     Orig(cpu);
+    if (was_pending && mgr.telemetry_log_enabled()) {
+        std::fprintf(stderr, "[offline_battle] PlayerMgrLoadHook exit\n");
+        std::fflush(stderr);
+    }
 }
 
 void PlayerMgrSetupCtrlsHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
-    if (ModConfigManager::instance().is_match_active() && cpu && cpu->mem) {
+    auto& mgr = ModConfigManager::instance();
+    if (mgr.is_match_active() && cpu && cpu->mem) {
+        if (mgr.telemetry_log_enabled() && (s_logged_vs_phase & 0x01u) == 0u) {
+            s_logged_vs_phase |= 0x01u;
+            std::fprintf(stderr, "[offline_battle] PlayerMgrSetupCtrlsHook\n");
+            std::fflush(stderr);
+        }
         force_offline_enl(cpu->mem);
         const uint32_t main_mgr = guest::read32(cpu->mem, addr::kMainMgrPtr, 0u);
         if (guest::mem_ok(cpu->mem, main_mgr, 0x2D0u)) {
@@ -496,7 +546,7 @@ void PlayerMgrSetupCtrlsHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
         }
     }
     Orig(cpu);
-    if (ModConfigManager::instance().is_match_active() && cpu && cpu->mem) {
+    if (mgr.is_match_active() && cpu && cpu->mem) {
         const uint32_t main_mgr = guest::read32(cpu->mem, addr::kMainMgrPtr, 0u);
         if (guest::mem_ok(cpu->mem, main_mgr, 0x2D0u)) {
             guest::write32(cpu->mem, main_mgr + addr::kMainMgrLocalPlayerNumOff, 1u);
@@ -802,6 +852,11 @@ void PlayerCalcHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
     }
 
     const uint32_t slot = guest::read32(mem, player + addr::kPlayerSlotIdxOff, 99u);
+    if (mgr.telemetry_log_enabled() && (s_logged_vs_phase & 0x02u) == 0u) {
+        s_logged_vs_phase |= 0x02u;
+        std::fprintf(stderr, "[offline_battle] PlayerCalcHook first entry slot=%u\n", slot);
+        std::fflush(stderr);
+    }
     if (slot == 0u && mgr.consume_quit_match_request()) {
         if (trigger_return_to_lobby_scene(cpu, true)) {
             return;
@@ -841,9 +896,9 @@ void PlayerCalcHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
                 if (mgr.telemetry_log_enabled()) {
                     std::fprintf(stderr,
                                  "[offline_battle] Stage %d calibrated spawns: Alpha=(%.1f,%.1f,%.1f) "
-                                 "Bravo=(%.1f,%.1f,%.1f)\n",
+                                 "Bravo=(%.1f,%.1f,%.1f) kclNavCells=%d\n",
                                  s_nav.stage_id(), s_alpha_spawn.x, s_alpha_spawn.y, s_alpha_spawn.z, s_bravo_spawn.x,
-                                 s_bravo_spawn.y, s_bravo_spawn.z);
+                                 s_bravo_spawn.y, s_bravo_spawn.z, s_nav.kcl_nav_walkable_count());
                 }
             }
         }
@@ -851,6 +906,7 @@ void PlayerCalcHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
         const auto cfg = mgr.get_config();
         if (slot == 0u) {
             ++s_match_frames;
+            s_match_frames_atomic.store(s_match_frames, std::memory_order_relaxed);
             if (s_test_quit_frame > 0u && s_match_frames == s_test_quit_frame) {
                 if (mgr.telemetry_log_enabled()) {
                     std::fprintf(stderr, "[offline_battle] Test quit frame %u reached -> requesting early quit\n",
@@ -879,24 +935,36 @@ void PlayerCalcHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
                     s_ranked_obj = polled;
                 }
             }
-            const uint32_t custom_frames = match_timer_frames(cfg.timer_preset);
+            const uint32_t custom_frames = ai::SelfPlayTrainer::instance().enabled()
+                                               ? ai::SelfPlayTrainer::instance().match_tick_limit()
+                                               : match_timer_frames(cfg.timer_preset);
             const float total_frames = (custom_frames > 0u)
                                            ? static_cast<float>(custom_frames)
                                            : ((cfg.rule == BattleRule::TurfWar) ? (180.0f * 60.0f) : (300.0f * 60.0f));
             const float progress = std::clamp(static_cast<float>(s_match_frames) / total_frames, 0.0f, 1.0f);
-            if ((s_match_frames % 120u) == 1u) {
+            const bool selfplay = ai::SelfPlayTrainer::instance().enabled();
+            if (!selfplay && (s_match_frames % 120u) == 1u) {
                 s_learned_cache = ai::ImitationManager::instance().snapshot_model();
             }
-            const ai::LearnedPlaystyleModel* lm_ptr =
-                (cfg.use_learned_ai && s_learned_cache.total_samples >= 200u) ? &s_learned_cache : nullptr;
+            const ai::LearnedPlaystyleModel* lm_alpha =
+                selfplay ? ai::SelfPlayTrainer::instance().model_for_team(0)
+                         : ((cfg.use_learned_ai && s_learned_cache.total_samples >= 200u) ? &s_learned_cache : nullptr);
+            const ai::LearnedPlaystyleModel* lm_bravo =
+                selfplay ? ai::SelfPlayTrainer::instance().model_for_team(1) : lm_alpha;
             const float imit_w =
-                cfg.use_learned_ai ? (static_cast<float>(std::clamp(cfg.imitation_strength, 0, 100)) / 100.0f) : 0.0f;
+                selfplay ? ai::SelfPlayTrainer::instance().imitation_weight()
+                         : (cfg.use_learned_ai ? (static_cast<float>(std::clamp(cfg.imitation_strength, 0, 100)) / 100.0f)
+                                               : 0.0f);
 
             const auto& obs_now = s_perception.observations();
+            const bool human_in_slot0 = !selfplay;
+            const bool human_rally_active =
+                human_in_slot0 && (s_match_frames < s_human_rally_until_frame.load(std::memory_order_relaxed));
             s_director_alpha.update(0, cfg.rule, cfg.difficulty, progress, obs_now, s_nav, s_match_frames,
-                                    &s_ranked_obj, &s_perception, lm_ptr, imit_w);
+                                    &s_ranked_obj, &s_perception, lm_alpha, imit_w, human_in_slot0,
+                                    human_rally_active);
             s_director_bravo.update(1, cfg.rule, cfg.difficulty, progress, obs_now, s_nav, s_match_frames,
-                                    &s_ranked_obj, &s_perception, lm_ptr, imit_w);
+                                    &s_ranked_obj, &s_perception, lm_bravo, imit_w, false, false);
 
             // Populate Slot 0 human scoreboard/telemetry snapshot & record human gameplay demo samples
             const uint8_t act_sq = guest::read8(mem, player + addr::kPlayerActSquidOff, 0u);
@@ -904,7 +972,10 @@ void PlayerCalcHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
             const uint8_t act_sh = guest::read8(mem, player + addr::kPlayerActShootOff, 0u);
             const uint8_t act_sb = guest::read8(mem, player + addr::kPlayerActSubOff, 0u);
             const bool human_match_started = guest::read8(mem, player + addr::kPlayerMatchStartedOff, 0u) != 0u;
-            if (cfg.record_human_gameplay && human_match_started && me.alive && s_spawns_calibrated &&
+            const bool human_gameplay_active =
+                human_match_started && s_vs_gameplay_live.load(std::memory_order_relaxed) &&
+                !s_vs_match_finished.load(std::memory_order_relaxed);
+            if (!selfplay && cfg.record_human_gameplay && human_gameplay_active && me.alive && s_spawns_calibrated &&
                 (s_match_frames % 4u) == 0u) {
                 const ai::BotSenseSnapshot h_sense = s_perception.evaluate_for_bot(
                     0, s_nav, ai::profile_for(Difficulty::Hard), s_match_frames, &s_ranked_obj);
@@ -925,38 +996,40 @@ void PlayerCalcHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
                                                ds.features);
                 ai::ImitationManager::instance().record_sample(ds);
             }
-            auto& sn0 = s_telemetry[0];
-            sn0.active = true;
-            sn0.slot = 0;
-            sn0.team = 0;
-            sn0.weapon_id = me.weapon_id;
-            copy_slot_name(sn0.name, !s_active_slot_names[0].empty() ? s_active_slot_names[0] : std::string("You"));
-            sn0.role_name = "Human";
-            sn0.state_name = me.alive ? (me.submerged ? "Squid" : "Active") : "Respawning";
-            sn0.pos_x = me.pos.x;
-            sn0.pos_y = me.pos.y;
-            sn0.pos_z = me.pos.z;
-            sn0.ink_frac = me.ink_norm;
-            sn0.damage = me.damage;
-            if (s_has_last_pos[0] && me.alive && s_prev_alive[0]) {
-                const float d = me.pos.dist_xz(s_last_pos[0]);
-                const float max_step = 6.0f * s_nav.world_scale();
-                if (d < max_step) sn0.dist_moved += d;
+            if (!selfplay) {
+                auto& sn0 = s_telemetry[0];
+                sn0.active = true;
+                sn0.slot = 0;
+                sn0.team = 0;
+                sn0.weapon_id = me.weapon_id;
+                copy_slot_name(sn0.name, !s_active_slot_names[0].empty() ? s_active_slot_names[0] : std::string("You"));
+                sn0.role_name = "Human";
+                sn0.state_name = me.alive ? (me.submerged ? "Squid" : "Active") : "Respawning";
+                sn0.pos_x = me.pos.x;
+                sn0.pos_y = me.pos.y;
+                sn0.pos_z = me.pos.z;
+                sn0.ink_frac = me.ink_norm;
+                sn0.damage = me.damage;
+                if (s_has_last_pos[0] && me.alive && s_prev_alive[0]) {
+                    const float d = me.pos.dist_xz(s_last_pos[0]);
+                    const float max_step = 6.0f * s_nav.world_scale();
+                    if (d < max_step) sn0.dist_moved += d;
+                }
+                s_last_pos[0] = me.pos;
+                s_has_last_pos[0] = true;
+                if (s_prev_alive[0] && !me.alive) ++sn0.deaths;
+                s_prev_alive[0] = me.alive;
+                if (act_sh) ++sn0.paint_ticks;
+                if (act_sb && !s_prev_sub_pressed[0]) ++sn0.subs_used;
+                s_prev_sub_pressed[0] = act_sb ? 1u : 0u;
+                if (me.special_active && !s_prev_special_active[0]) ++sn0.specials_used;
+                s_prev_special_active[0] = me.special_active;
+                if (me.alive) {
+                    const float sample = (me.submerged || act_sq) ? 1.0f : 0.0f;
+                    sn0.swim_frac = sn0.swim_frac * 0.985f + sample * 0.015f;
+                }
+                mgr.update_telemetry(0, sn0);
             }
-            s_last_pos[0] = me.pos;
-            s_has_last_pos[0] = true;
-            if (s_prev_alive[0] && !me.alive) ++sn0.deaths;
-            s_prev_alive[0] = me.alive;
-            if (act_sh) ++sn0.paint_ticks;
-            if (act_sb && !s_prev_sub_pressed[0]) ++sn0.subs_used;
-            s_prev_sub_pressed[0] = act_sb ? 1u : 0u;
-            if (me.special_active && !s_prev_special_active[0]) ++sn0.specials_used;
-            s_prev_special_active[0] = me.special_active;
-            if (me.alive) {
-                const float sample = (me.submerged || act_sq) ? 1.0f : 0.0f;
-                sn0.swim_frac = sn0.swim_frac * 0.985f + sample * 0.015f;
-            }
-            mgr.update_telemetry(0, sn0);
 
             if (mgr.telemetry_log_enabled()) {
                 // Verify live Slot 0 action offsets on human inputs if pressed
@@ -1009,7 +1082,9 @@ void PlayerCalcHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
                     std::fflush(stderr);
                 }
             }
-        } else {
+        }
+        if (slot > 0u || ai::SelfPlayTrainer::instance().enabled()) {
+            const bool selfplay = ai::SelfPlayTrainer::instance().enabled();
             auto& brain = s_bots[slot];
             if (!s_slot_initialized[slot]) {
                 brain.init(static_cast<int>(slot), me.team, me.weapon_id, cfg.difficulty,
@@ -1019,9 +1094,21 @@ void PlayerCalcHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
             brain.set_difficulty(cfg.difficulty);
 
             const bool match_started = guest::read8(mem, player + addr::kPlayerMatchStartedOff, 0u) != 0u;
-            if (!match_started) {
+            bool slot0_started = match_started;
+            if (slot != 0u && obs_all[0].valid && obs_all[0].player_ptr != 0u &&
+                guest::mem_ok(mem, obs_all[0].player_ptr, 0x500u)) {
+                slot0_started = guest::read8(mem, obs_all[0].player_ptr + addr::kPlayerMatchStartedOff, 0u) != 0u;
+            }
+            const bool gameplay_active =
+                match_started && slot0_started && s_vs_gameplay_live.load(std::memory_order_relaxed) &&
+                !s_vs_match_finished.load(std::memory_order_relaxed);
+            if (!gameplay_active) {
                 ai::BotControlOutput idle_out{};
+                idle_out.aim_dir = me.forward.normalized_xz({0.0f, 0.0f, (me.team == 0) ? -1.0f : 1.0f});
                 write_virtual_input(mem, player, me.pos, idle_out);
+                guest::write8(mem, player + addr::kPlayerSpecialReqByteOff, 0u);
+                guest::write32(mem, player + addr::kPlayerSpecialHoldCntOff, 0u);
+                s_selfplay_shooting[slot] = false;
             } else {
                 const ai::DifficultyProfile prof = ai::profile_for(cfg.difficulty);
                 const ai::BotSenseSnapshot sense =
@@ -1029,20 +1116,32 @@ void PlayerCalcHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
                 const auto& dir_mgr = (me.team == 0) ? s_director_alpha : s_director_bravo;
                 const auto& dir = dir_mgr.directive_for(static_cast<int>(slot));
 
-                const uint32_t custom_frames = match_timer_frames(cfg.timer_preset);
+                const uint32_t custom_frames = selfplay ? ai::SelfPlayTrainer::instance().match_tick_limit()
+                                                        : match_timer_frames(cfg.timer_preset);
                 const float total_frames =
                     (custom_frames > 0u) ? static_cast<float>(custom_frames)
                                          : ((cfg.rule == BattleRule::TurfWar) ? (180.0f * 60.0f) : (300.0f * 60.0f));
                 const float bot_progress = std::clamp(static_cast<float>(s_match_frames) / total_frames, 0.0f, 1.0f);
                 const ai::LearnedPlaystyleModel* lm_ptr =
-                    (cfg.use_learned_ai && s_learned_cache.total_samples >= 200u) ? &s_learned_cache : nullptr;
-                const float imit_w = cfg.use_learned_ai
-                                         ? (static_cast<float>(std::clamp(cfg.imitation_strength, 0, 100)) / 100.0f)
-                                         : 0.0f;
+                    selfplay
+                        ? ai::SelfPlayTrainer::instance().model_for_team(me.team)
+                        : ((cfg.use_learned_ai && s_learned_cache.total_samples >= 200u) ? &s_learned_cache : nullptr);
+                const float imit_w =
+                    selfplay
+                        ? ai::SelfPlayTrainer::instance().imitation_weight()
+                        : (cfg.use_learned_ai
+                               ? (static_cast<float>(std::clamp(cfg.imitation_strength, 0, 100)) / 100.0f)
+                               : 0.0f);
 
                 const ai::BotControlOutput out = brain.tick(obs_all, sense, dir, s_nav, dir_mgr.node_crowd_penalties(),
                                                             1.0f / 60.0f, s_match_frames, lm_ptr, imit_w, bot_progress);
                 write_virtual_input(mem, player, me.pos, out);
+                s_selfplay_shooting[slot] = out.shoot;
+                if (selfplay && me.alive && s_spawns_calibrated && (s_match_frames % 12u) == 0u) {
+                    float sp_feat[ai::kImitFeatureDim]{};
+                    ai::extract_imitation_features(me, sense, dir, s_nav, bot_progress, sp_feat);
+                    ai::SelfPlayTrainer::instance().record_bot_action(s_match_frames, me.team, sp_feat, out);
+                }
 
                 // Wire Special activation via native PlayerCalcInput bytes (+0x0E3 / +0x4E8)
                 if (out.special && me.special_ready && !me.special_active) {
@@ -1103,6 +1202,17 @@ void PlayerCalcHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
                 }
                 mgr.update_telemetry(static_cast<int>(slot), snap);
 
+                if (selfplay && slot == 0u && s_spawns_calibrated) {
+                    std::array<ai::InkSample, 8> foot_ink{};
+                    std::array<int, 8> unstucks{};
+                    for (int b = 0; b < 8; ++b) {
+                        foot_ink[static_cast<size_t>(b)] = s_perception.live_floor_ink(b);
+                        unstucks[static_cast<size_t>(b)] = s_bots[static_cast<size_t>(b)].unstuck_count();
+                    }
+                    ai::SelfPlayTrainer::instance().record_tick(s_match_frames, obs_all, foot_ink, unstucks,
+                                                                s_selfplay_shooting, s_ranked_obj, s_nav);
+                }
+
                 if (sj_slot >= 0 && sj_target_ptr != 0u) {
                     lock.unlock();
                     const bool sj_ok = try_trigger_guest_superjump(cpu, mem, player, sj_target_ptr, sj_slot);
@@ -1138,7 +1248,9 @@ bool handle_seq_vs_tick(CPUState* cpu, uint32_t seq_ptr, bool force_write_limit)
         }
     }
     const auto cfg = mgr.get_config();
-    const uint32_t custom_frames = match_timer_frames(cfg.timer_preset);
+    const uint32_t custom_frames = ai::SelfPlayTrainer::instance().enabled()
+                                       ? ai::SelfPlayTrainer::instance().match_tick_limit()
+                                       : match_timer_frames(cfg.timer_preset);
     if (custom_frames > 0u) {
         bool write_now = force_write_limit;
         bool log_now = false;
@@ -1164,36 +1276,108 @@ bool handle_seq_vs_tick(CPUState* cpu, uint32_t seq_ptr, bool force_write_limit)
 
 void SeqVsExchangeClockHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
     const uint32_t seq_ptr = (cpu && cpu->r[3]) ? cpu->r[3] : 0u;
+    s_vs_gameplay_live.store(false, std::memory_order_relaxed);
+    auto& mgr = ModConfigManager::instance();
+    if (mgr.is_match_active() && mgr.telemetry_log_enabled() && (s_logged_vs_phase & 0x04u) == 0u) {
+        s_logged_vs_phase |= 0x04u;
+        std::fprintf(stderr, "[offline_battle] SeqVsExchangeClockHook first entry\n");
+        std::fflush(stderr);
+    }
     if (handle_seq_vs_tick(cpu, seq_ptr, true)) {
         return;
     }
     Orig(cpu);
 }
 
+void SeqVsStartDemoCalcHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
+    const uint32_t seq_ptr = (cpu && cpu->r[3]) ? cpu->r[3] : 0u;
+    s_vs_gameplay_live.store(false, std::memory_order_relaxed);
+    Orig(cpu);
+
+    auto& mgr = ModConfigManager::instance();
+    if (!mgr.is_match_active() || !ai::SelfPlayTrainer::instance().enabled() || !cpu || !cpu->mem || !seq_ptr) {
+        return;
+    }
+    static const bool fast_intro = []() {
+        const char* v = std::getenv("OFFLINE_BATTLE_SELFPLAY_FAST_INTRO");
+        return !(v && v[0] == '0');
+    }();
+    if (!fast_intro) return;
+
+    bool calibrated = false;
+    {
+        std::lock_guard lock(s_ai_mutex);
+        calibrated = s_spawns_calibrated;
+    }
+    if (calibrated && guest::mem_ok(cpu->mem, seq_ptr, 0x2A0u)) {
+        const uint32_t cd = guest::read32(cpu->mem, seq_ptr + addr::kSeqVSIntroCountdownOff, 0u);
+        if (cd > 240u && cd < 2000u) {
+            guest::write32(cpu->mem, seq_ptr + addr::kSeqVSIntroCountdownOff, 240u);
+        }
+    }
+}
+
 void SeqVsInGameCalcHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
     const uint32_t seq_ptr = (cpu && cpu->r[3]) ? cpu->r[3] : 0u;
+    auto& mgr = ModConfigManager::instance();
+    if (mgr.is_match_active() && mgr.telemetry_log_enabled() && (s_logged_vs_phase & 0x08u) == 0u) {
+        s_logged_vs_phase |= 0x08u;
+        std::fprintf(stderr, "[offline_battle] SeqVsInGameCalcHook first entry\n");
+        std::fflush(stderr);
+    }
     if (handle_seq_vs_tick(cpu, seq_ptr, false)) {
         return;
     }
     Orig(cpu);
+    if (mgr.is_match_active() && cpu && cpu->mem && guest::mem_ok(cpu->mem, seq_ptr, 0x2B0u)) {
+        const uint32_t game_frame = guest::read32(cpu->mem, seq_ptr + addr::kSeqVSGameFrameOff, 0u);
+        if (!s_vs_match_finished.load(std::memory_order_relaxed) && game_frame > 0u) {
+            s_vs_gameplay_live.store(true, std::memory_order_relaxed);
+        }
+    }
 }
 
 void SeqVsLastMinCalcHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
     const uint32_t seq_ptr = (cpu && cpu->r[3]) ? cpu->r[3] : 0u;
+    auto& mgr = ModConfigManager::instance();
     if (handle_seq_vs_tick(cpu, seq_ptr, false)) {
         return;
+    }
+    Orig(cpu);
+    if (mgr.is_match_active() && !s_vs_match_finished.load(std::memory_order_relaxed)) {
+        s_vs_gameplay_live.store(true, std::memory_order_relaxed);
+    }
+}
+
+void SeqVsWaitFinishHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
+    auto& mgr = ModConfigManager::instance();
+    if (mgr.is_match_active()) {
+        s_vs_gameplay_live.store(false, std::memory_order_relaxed);
+        s_vs_match_finished.store(true, std::memory_order_relaxed);
+        if (mgr.telemetry_log_enabled() && (s_logged_vs_phase & 0x10u) == 0u) {
+            s_logged_vs_phase |= 0x10u;
+            std::fprintf(stderr, "[offline_battle] SeqVsWaitFinishHook -> locking bots\n");
+            std::fflush(stderr);
+        }
     }
     Orig(cpu);
 }
 
 void SeqVsResultCalcHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
     const uint32_t seq_ptr = (cpu && cpu->r[3]) ? cpu->r[3] : 0u;
+    auto& mgr = ModConfigManager::instance();
+    if (mgr.is_match_active()) {
+        s_vs_gameplay_live.store(false, std::memory_order_relaxed);
+        s_vs_match_finished.store(true, std::memory_order_relaxed);
+    }
     Orig(cpu);
 
-    auto& mgr = ModConfigManager::instance();
     if (mgr.is_match_active() && cpu && cpu->mem && guest::mem_ok(cpu->mem, seq_ptr, 0x260u)) {
         const uint32_t state_frames = guest::read32(cpu->mem, seq_ptr + addr::kSeqVSStateFramesOff, 0u);
-        if (state_frames >= 240u) {
+        const bool selfplay = ai::SelfPlayTrainer::instance().enabled();
+        const uint32_t wait_frames = selfplay ? 10u : 240u;
+        const uint32_t direct_frames = selfplay ? 30u : 360u;
+        if (state_frames >= wait_frames) {
             save_current_match_summary(false);
             uint32_t ret = 0u;
             const uint32_t old_r1 = cpu->r[1];
@@ -1205,7 +1389,7 @@ void SeqVsResultCalcHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
                 guest::write32(cpu->mem, scratch + 0x04u, addr::kSafeStringVtable);
                 cpu->r[1] = frame_sp;
                 guest::call_guest_with_frame(cpu, addr::kSceneMgrChangeSceneStr, {scratch}, &ret);
-                if (ret == 0u && state_frames >= 360u) {
+                if (ret == 0u && state_frames >= direct_frames) {
                     guest::call_guest_with_frame(cpu, addr::kSceneMgrChangeSceneDirect, {scratch});
                     ret = 2u;
                 }
@@ -1214,6 +1398,10 @@ void SeqVsResultCalcHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
             if (ret != 0u) {
                 mgr.set_match_active(false);
                 mgr.set_pending_offline_launch(false);
+                s_vs_gameplay_live.store(false, std::memory_order_relaxed);
+                s_vs_match_finished.store(false, std::memory_order_relaxed);
+                s_human_rally_until_frame.store(0u, std::memory_order_relaxed);
+                s_match_frames_atomic.store(0u, std::memory_order_relaxed);
                 {
                     std::lock_guard lock(s_ai_mutex);
                     s_ai_session_initialized = false;
@@ -1247,9 +1435,36 @@ void SeqVsExitHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
     if (was_offline_match) {
         mgr.set_match_active(false);
         mgr.set_pending_offline_launch(false);
+        s_vs_gameplay_live.store(false, std::memory_order_relaxed);
+        s_vs_match_finished.store(false, std::memory_order_relaxed);
+        s_human_rally_until_frame.store(0u, std::memory_order_relaxed);
+        s_match_frames_atomic.store(0u, std::memory_order_relaxed);
         std::lock_guard lock(s_ai_mutex);
         s_ai_session_initialized = false;
         s_timer_applied = false;
+    }
+}
+
+void HumanVpadCaptureHook::Callback(CPUState* cpu, uint32_t /*addr*/) {
+    const uint32_t vpad_buf = cpu ? cpu->r[4] : 0u;
+    Orig(cpu);
+    auto& mgr = ModConfigManager::instance();
+    if (!mgr.is_match_active() || ai::SelfPlayTrainer::instance().enabled() || !cpu || !cpu->mem || !vpad_buf) {
+        return;
+    }
+    if (guest::mem_ok(cpu->mem, vpad_buf, 12u)) {
+        const uint32_t hold = guest::read32(cpu->mem, vpad_buf + 0x00u, 0u);
+        const uint32_t trig = guest::read32(cpu->mem, vpad_buf + 0x04u, 0u);
+        s_latest_vpad_hold.store(hold, std::memory_order_relaxed);
+        if ((trig & 0x0200u) != 0u) { // Wii U VPAD_BUTTON_UP ("C'mon! / To Me!")
+            const uint32_t now_f = s_match_frames_atomic.load(std::memory_order_relaxed);
+            s_human_rally_until_frame.store(now_f + 600u, std::memory_order_relaxed);
+            if (mgr.telemetry_log_enabled()) {
+                std::fprintf(stderr, "[offline_battle] Human D-pad Up ('To Me!') rally active for 10s (f=%u)\n",
+                             now_f);
+                std::fflush(stderr);
+            }
+        }
     }
 }
 
@@ -1323,10 +1538,23 @@ int prepare_offline_game_info(CPUState* cpu, uint8_t* mem, int requested_stage_i
         return -1;
     }
 
-    // Preserve human player on Slot 0 Alpha team
+    const bool selfplay = ai::SelfPlayTrainer::instance().enabled();
+    if (selfplay) {
+        team_format = TeamFormat::Standard4v4;
+    }
+
+    // Preserve Slot 0 Alpha team (human in normal mode; mirrored bot in self-play)
     guest::write32(mem, slot0_info + addr::kPlayerInfoIndex, 0u);
     guest::write8(mem, slot0_info + addr::kPlayerInfoValid, 1u);
     guest::write32(mem, slot0_info + addr::kPlayerInfoTeam, 0u);
+    s_active_match_seed = roster_seed ? roster_seed : 0x51A7BEEFu;
+    std::array<int, 4> mirrored_wpns{};
+    if (selfplay) {
+        mirrored_wpns = ai::SelfPlayTrainer::instance().pick_mirrored_team_weapons(s_active_match_seed);
+        guest::call_guest_with_frame(
+            cpu, addr::kPlayerInfoApplyWeapon,
+            {slot0_info + addr::kPlayerInfoWeaponBlock, static_cast<uint32_t>(mirrored_wpns[0])});
+    }
     const int player_weapon_id = static_cast<int>(guest::read32(mem, slot0_info + addr::kPlayerInfoWeaponBlock, 1040u));
 
     std::array<uint8_t, addr::kPlayerInfoSize> template_bytes{};
@@ -1336,12 +1564,14 @@ int prepare_offline_game_info(CPUState* cpu, uint8_t* mem, int requested_stage_i
 
     int populated_slots = 1;
     uint32_t next_slot = 1u;
-    s_active_match_seed = roster_seed ? roster_seed : 0x51A7BEEFu;
     s_active_slot_names.fill("");
-    s_active_slot_names[0] = "You";
+    s_active_slot_names[0] = selfplay ? "Alpha-0" : "You";
     const auto roster = ModConfigManager::instance().resolve_roster(s_active_match_seed, player_weapon_id);
     for (size_t i = 0; i < roster.size(); ++i) {
-        const auto& bot = roster[i].spec;
+        auto bot = roster[i].spec;
+        if (selfplay) {
+            bot.weapon_set_id = mirrored_wpns[static_cast<size_t>(bot.slot) % 4u];
+        }
         const std::string& resolved_name = roster[i].name;
         if (!slot_active_for_format(team_format, bot.slot)) continue;
         if (next_slot >= addr::kPlayerSlotCount) break;
@@ -1422,17 +1652,23 @@ void install(const SplatModHost* host) {
     PlayerBindNameHook::InstallAt(host, addr::kPlayerBindNameHook, HookPriority::HIGH);
     PlayerCalcHook::InstallAt(host, addr::kPlayerCalc, HookPriority::HIGH);
     SeqVsExchangeClockHook::InstallAt(host, addr::kSeqVSExchangeClock, HookPriority::HIGH);
+    SeqVsStartDemoCalcHook::InstallAt(host, addr::kSeqVSStartDemoCalc, HookPriority::HIGH);
     SeqVsInGameCalcHook::InstallAt(host, addr::kSeqVSInGameCalc, HookPriority::HIGH);
     SeqVsLastMinCalcHook::InstallAt(host, addr::kSeqVSLastMinCalc, HookPriority::HIGH);
+    SeqVsWaitFinishHook::InstallAt(host, addr::kSeqVSWaitFinish, HookPriority::HIGH);
     SeqVsResultCalcHook::InstallAt(host, addr::kSeqVSResultCalc, HookPriority::HIGH);
     SeqVsExitHook::InstallAt(host, addr::kSeqVSExitRouter, HookPriority::HIGH);
+    HumanVpadCaptureHook::InstallAt(host, addr::kVpadReadAddr, HookPriority::LOW);
 }
 
 void uninstall(const SplatModHost* host) {
+    HumanVpadCaptureHook::Uninstall(host);
     SeqVsExitHook::Uninstall(host);
     SeqVsResultCalcHook::Uninstall(host);
+    SeqVsWaitFinishHook::Uninstall(host);
     SeqVsLastMinCalcHook::Uninstall(host);
     SeqVsInGameCalcHook::Uninstall(host);
+    SeqVsStartDemoCalcHook::Uninstall(host);
     SeqVsExchangeClockHook::Uninstall(host);
     PlayerCalcHook::Uninstall(host);
     PlayerBindNameHook::Uninstall(host);

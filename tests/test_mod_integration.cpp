@@ -350,11 +350,21 @@ int main(int argc, char** argv) {
     cpu.mem = g_fake_arena.data();
     cpu.r[1] = 0x10800000u;
     cpu.r[3] = 0x10900000u;
+    bool has_wait_finish_hook = false;
+    bool has_vpad_capture_hook = false;
     for (const auto& rec : g_hooks) {
+        if (rec.guest_addr == 0x027546DCu && rec.active) {
+            has_wait_finish_hook = true;
+        }
+        if (rec.guest_addr == 0x02DD35C8u && rec.active) {
+            has_vpad_capture_hook = true;
+        }
         if (rec.guest_addr == 0x02641C1Cu && rec.cb) {
             rec.cb(&cpu, rec.guest_addr);
         }
     }
+    REQUIRE(has_wait_finish_hook);
+    REQUIRE(has_vpad_capture_hook);
 
     fn_shutdown();
 

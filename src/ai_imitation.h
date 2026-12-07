@@ -110,6 +110,9 @@ bool read_learned_model_file(const std::string& path, LearnedPlaystyleModel& out
 /** Writes a trained `offline_battle_learned.bin` model file. */
 bool write_learned_model_file(const std::string& path, const LearnedPlaystyleModel& model);
 
+/** Loads the official pre-trained AI model embedded directly inside the mod binary. */
+bool load_builtin_learned_model(LearnedPlaystyleModel& out_model);
+
 /**
  * Loads and merges all valid `.bin` / `.splatdemo` files across explicit files or directories,
  * deduplicating identical files by 64-bit content fingerprint.
@@ -119,6 +122,16 @@ DemoCollectionStats load_all_demo_files_from_paths(const std::vector<std::string
 
 /** Trains heatmaps, waypoints, tactical priors, and the 16->16->4 MLP purely from `samples`. */
 LearnedPlaystyleModel train_model_from_samples(uint32_t matches, const std::vector<DemoSample>& samples);
+
+/** Averages MLP weights, tactical priors, and per-stage heatmaps across parallel worker models. */
+bool merge_learned_models(const std::vector<LearnedPlaystyleModel>& models,
+                          const LearnedPlaystyleModel* base_model,
+                          LearnedPlaystyleModel& out_model,
+                          bool es_batch_scale = false);
+
+/** Re-extracts up to `kImitMaxStageWaypoints` well-separated `(rel_u, rel_y, rel_v)` peaks from `model.stage_heatmap[stage_id]`. */
+void rebuild_stage_waypoints_from_heatmap(LearnedPlaystyleModel& model, int stage_id,
+                                          const float* mean_rel_y_grid = nullptr);
 
 /** Exports a human-readable & machine-readable JSON analytics report of a demo pack + trained model. */
 bool write_dataset_json_report(const std::string& out_json_path, const DemoCollectionStats& stats,
@@ -139,6 +152,8 @@ public:
     bool finish_match_and_train(bool auto_train = true);
     bool train_from_saved_demos();
     bool export_shareable_pack(bool local_only, std::string& out_demo_path, std::string& out_json_path) const;
+    bool apply_selfplay_model(const LearnedPlaystyleModel& model);
+    bool restore_builtin_model();
     void reset_all_data();
 
     ImitationPrediction predict(const float features[kImitFeatureDim]) const;
@@ -147,6 +162,9 @@ public:
     LearnedPlaystyleModel snapshot_model() const;
     uint32_t current_match_samples() const;
     uint32_t loaded_demo_file_count() const;
+    uint32_t local_recorded_matches() const;
+    bool using_builtin_model() const;
+    std::string export_dir() const;
 
 private:
     ImitationManager() = default;
@@ -163,6 +181,8 @@ private:
     int cur_stage_id_ = 0;
     BattleRule cur_rule_ = BattleRule::TurfWar;
     uint32_t loaded_demo_files_ = 0;
+    uint32_t local_recorded_matches_ = 0;
+    bool using_builtin_model_ = false;
     std::vector<DemoSample> match_buffer_;
     LearnedPlaystyleModel model_{};
 };

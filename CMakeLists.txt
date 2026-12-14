@@ -98,7 +98,7 @@ if(OFFLINE_BATTLE_BUILD_TESTS)
     add_test(NAME offline_battle_mod_integration COMMAND offline_battle_mod_test $<TARGET_FILE:offline_battle>)
 endif()
 
-set(SPLATPC_PORT_INCLUDE_DIR "" CACHE PATH "Optional path to SplatPC-Splatoon-Native-PC-Port/recompiler/port/include for header sync")
+set(SPLATPC_PORT_INCLUDE_DIR "" CACHE PATH "Optional path to SplatPC-Splatoon-Native-PC-Port/SplatPortEngine for header sync")
 set(_sync_upstream_arg "")
 if(NOT SPLATPC_PORT_INCLUDE_DIR STREQUAL "")
     set(_sync_upstream_arg "-DUPSTREAM_DIR=${SPLATPC_PORT_INCLUDE_DIR}")

@@ -9,7 +9,7 @@ if(NOT MODE STREQUAL "check" AND NOT MODE STREQUAL "sync")
 endif()
 
 if(NOT DEFINED UPSTREAM_DIR OR UPSTREAM_DIR STREQUAL "")
-    set(_default_upstream "${CMAKE_CURRENT_LIST_DIR}/../../SplatPC-Splatoon-Native-PC-Port/recompiler/port/include")
+    set(_default_upstream "${CMAKE_CURRENT_LIST_DIR}/../../SplatPC-Splatoon-Native-PC-Port/SplatPortEngine")
     get_filename_component(UPSTREAM_DIR "${_default_upstream}" ABSOLUTE)
 else()
     get_filename_component(UPSTREAM_DIR "${UPSTREAM_DIR}" ABSOLUTE)
@@ -18,17 +18,20 @@ endif()
 get_filename_component(LOCAL_DIR "${CMAKE_CURRENT_LIST_DIR}/../include" ABSOLUTE)
 
 set(_api_files
-    splat_mod_api.h
-    splat_cpu_state.h
+    "ModSdk/include/SplatModApi.hpp|SplatModApi.hpp"
+    "ModSdk/include/SplatModMacros.hpp|SplatModMacros.hpp"
+    "Common/include/CpuState.hpp|CpuState.hpp"
 )
 
 if(NOT IS_DIRECTORY "${UPSTREAM_DIR}")
-    message(FATAL_ERROR "Upstream SplatPC include directory not found: ${UPSTREAM_DIR}\nPass -DUPSTREAM_DIR=<path-to-recompiler/port/include>.")
+    message(FATAL_ERROR "Upstream SplatPortEngine directory not found: ${UPSTREAM_DIR}\nPass -DUPSTREAM_DIR=<path-to-SplatPortEngine>.")
 endif()
 
-foreach(_f IN LISTS _api_files)
-    if(NOT EXISTS "${UPSTREAM_DIR}/${_f}")
-        message(FATAL_ERROR "Missing upstream header: ${UPSTREAM_DIR}/${_f}\nPass -DUPSTREAM_DIR=<path-to-recompiler/port/include>.")
+foreach(_spec IN LISTS _api_files)
+    string(REPLACE "|" ";" _parts "${_spec}")
+    list(GET _parts 0 _rel_src)
+    if(NOT EXISTS "${UPSTREAM_DIR}/${_rel_src}")
+        message(FATAL_ERROR "Missing upstream SplatPortEngine header: ${UPSTREAM_DIR}/${_rel_src}\nPass -DUPSTREAM_DIR=<path-to-SplatPortEngine>.")
     endif()
 endforeach()
 
@@ -48,8 +51,11 @@ endfunction()
 
 if(MODE STREQUAL "sync")
     set(_updated_count 0)
-    foreach(_f IN LISTS _api_files)
-        set(_src "${UPSTREAM_DIR}/${_f}")
+    foreach(_spec IN LISTS _api_files)
+        string(REPLACE "|" ";" _parts "${_spec}")
+        list(GET _parts 0 _rel_src)
+        list(GET _parts 1 _f)
+        set(_src "${UPSTREAM_DIR}/${_rel_src}")
         set(_dst "${LOCAL_DIR}/${_f}")
         set(_needs_copy TRUE)
         if(EXISTS "${_dst}")
@@ -70,8 +76,11 @@ if(MODE STREQUAL "sync")
     message(STATUS "Mod API header sync complete (${_updated_count} file(s) updated).")
 else()
     set(_out_of_sync "")
-    foreach(_f IN LISTS _api_files)
-        set(_src "${UPSTREAM_DIR}/${_f}")
+    foreach(_spec IN LISTS _api_files)
+        string(REPLACE "|" ";" _parts "${_spec}")
+        list(GET _parts 0 _rel_src)
+        list(GET _parts 1 _f)
+        set(_src "${UPSTREAM_DIR}/${_rel_src}")
         set(_dst "${LOCAL_DIR}/${_f}")
         if(NOT EXISTS "${_dst}")
             list(APPEND _out_of_sync "${_f} (missing locally)")

@@ -79,7 +79,7 @@ jobs:
 
   build-linux:
     name: Build & Test (Linux x64)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
 
     steps:
       - name: Checkout repository
@@ -92,6 +92,16 @@ jobs:
 
       - name: Run tests
         run: ctest --test-dir build --output-on-failure
+
+      - name: Verify Linux binary portability
+        run: |
+          for bin in build/offline_battle.so build/offline_battle_ai_tool; do
+            ldd "$bin"
+            if ldd "$bin" | grep -q 'libstdc++\.so'; then
+              echo "Error: $bin dynamically links libstdc++.so" >&2
+              exit 1
+            fi
+          done
 
       - name: Package Linux artifacts
         run: |
